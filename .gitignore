@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Generated runtime artifacts & databases
+data/*.duckdb
+data/*.duckdb.wal
+data/*.sqlite
+data/*.sqlite-shm
+data/*.sqlite-wal
+data/handles/
+data/traces/
+data/replays/
+*.parquet
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
