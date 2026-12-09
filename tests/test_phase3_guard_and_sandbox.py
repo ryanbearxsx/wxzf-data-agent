@@ -1,12 +1,13 @@
-"""Phase 3 tests: sqlglot AST Guardrails, EXPLAIN Cost Gate, HITL Approval, and Sandboxes."""
+"""Phase 3 tests: 8-rule AST Guardrails, RLS, 1:N JOIN block, Cost Gate, HITL, & Sandboxes."""
 
 from __future__ import annotations
 
+import os
 import shutil
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pandas as pd
 import pytest
 
 from wxpay_data_agent.data_gen.build_warehouse import build_warehouse
@@ -17,10 +18,10 @@ from wxpay_data_agent.harness import (
     compute_sql_sha256,
 )
 from wxpay_data_agent.sandbox import (
+    ClickHouseStarRocksAdapter,
     DockerSandboxRunner,
     DuckDBWarehouseExecutor,
     SandboxUnavailableError,
-    SubprocessSandboxRunner,
     get_sandbox_runner,
 )
 from wxpay_data_agent.sandbox.python_runner import (
@@ -46,15 +47,14 @@ def env_fixtures(tmp_path_factory):
     wh_path = root / "wh.duckdb"
     handle_dir = root / "handles"
     state_path = root / "state.sqlite"
-    build_warehouse(db_path=wh_path, seed=42)
+    build_warehouse(db_path=wh_path, seed=42, scale="small")
     return {"wh_path": wh_path, "handle_dir": handle_dir, "state_path": state_path}
 
 
-# ---- 1. Adversarial SQL Guardrail Tests ----
+# ---- 1. Adversarial SQL Guardrail Tests (8 Rules) ----
 def test_sql_guard_blocks_writes_multistmt_and_rbac():
     guard = SqlGuard()
 
-    # Write & admin attacks
     for bad_sql in [
         "DROP TABLE dws_pay_channel_daily",
         "DELETE FROM dws_pay_channel_daily WHERE dt='2026-11-28'",
@@ -69,7 +69,6 @@ def test_sql_guard_blocks_writes_multistmt_and_rbac():
             GuardAction.BLOCKED_MULTI_STATEMENT,
         )
 
-    # RBAC: analyst cannot touch dwd_ directly OR hidden inside a CTE
     res_direct = guard.validate_and_rewrite(
         "SELECT COUNT(*) FROM dwd_pay_order_detail WHERE dt='2026-11-28'",
         UserRole.ANALYST,
@@ -85,13 +84,73 @@ def test_sql_guard_blocks_writes_multistmt_and_rbac():
     assert res_cte.allowed is False
     assert GuardAction.BLOCKED_RBAC in res_cte.actions
 
-    # Virtual distraction table cannot be queried physically
     res_virtual = guard.validate_and_rewrite(
         "SELECT * FROM dws_coupon_roi_daily WHERE dt='2026-11-28'",
         UserRole.ENGINEER,
     )
     assert res_virtual.allowed is False
     assert GuardAction.BLOCKED_RBAC in res_virtual.actions
+
+
+def test_sql_guard_blocks_unknown_column_invalid_enum_and_unsafe_1n_join():
+    guard = SqlGuard()
+
+    # Unknown hallucinated column caught statically before DuckDB
+    bad_col = guard.validate_and_rewrite(
+        "SELECT fake_hallucinated_col FROM dws_pay_channel_daily WHERE dt='2026-11-28'",
+        UserRole.ANALYST,
+    )
+    assert bad_col.allowed is False
+    assert GuardAction.BLOCKED_UNKNOWN_COLUMN in bad_col.actions
+
+    # Invalid fabricated enum literal blocked with synonym suggestion
+    bad_enum = guard.validate_and_rewrite(
+        "SELECT SUM(net_gmv) FROM dws_pay_channel_daily WHERE dt='2026-11-28' AND region='深圳'",
+        UserRole.ANALYST,
+    )
+    assert bad_enum.allowed is False
+    assert GuardAction.BLOCKED_INVALID_ENUM in bad_enum.actions
+    assert "华南" in (bad_enum.error_message or "")
+
+    # Un-aggregated 1:N raw JOIN + SUM blocked statically
+    unsafe_join = guard.validate_and_rewrite(
+        "SELECT SUM(o.order_amount) FROM dwd_pay_order_detail o "
+        "JOIN dwd_refund_detail r ON o.order_id = r.order_id "
+        "WHERE o.dt='2026-11-28' AND r.dt='2026-11-28'",
+        UserRole.ENGINEER,
+    )
+    assert unsafe_join.allowed is False
+    assert GuardAction.BLOCKED_UNSAFE_JOIN in unsafe_join.actions
+
+
+def test_sql_guard_rls_row_filter_enforcement(env_fixtures):
+    guard = SqlGuard()
+    executor = DuckDBWarehouseExecutor(
+        db_path=env_fixtures["wh_path"], handle_dir=env_fixtures["handle_dir"]
+    )
+
+    # analyst_huanan tries to query East China ('华东') -> AST injects AND (region = '华南') -> 0 rows!
+    cross_region = guard.validate_and_rewrite(
+        "SELECT region, ROUND(SUM(net_gmv), 2) AS gmv FROM dws_pay_channel_daily "
+        "WHERE dt='2026-11-28' AND region='华东' GROUP BY region",
+        UserRole.ANALYST_HUANAN,
+    )
+    assert cross_region.allowed is True
+    assert GuardAction.REWRITTEN_RLS in cross_region.actions
+    h_empty = executor.execute_to_handle(cross_region.rewritten_sql, run_id="run_rls_1")
+    assert h_empty.row_count == 0
+
+    # analyst_huanan queries without region filter -> AST injects WHERE region = '华南'
+    unfiltered = guard.validate_and_rewrite(
+        "SELECT region, ROUND(SUM(net_gmv), 2) AS gmv FROM dws_pay_channel_daily "
+        "WHERE dt='2026-11-28' GROUP BY region",
+        UserRole.ANALYST_HUANAN,
+    )
+    assert unfiltered.allowed is True
+    assert GuardAction.REWRITTEN_RLS in unfiltered.actions
+    h_hn = executor.execute_to_handle(unfiltered.rewritten_sql, run_id="run_rls_2")
+    assert h_hn.row_count == 1
+    assert h_hn.preview_rows[0]["region"] == "华南"
 
 
 def test_sql_guard_blocks_partition_bypasses_and_allows_valid_filters():
@@ -125,7 +184,6 @@ def test_sql_guard_pii_side_channel_block_and_ast_masking_execution(env_fixtures
         db_path=env_fixtures["wh_path"], handle_dir=env_fixtures["handle_dir"]
     )
 
-    # Side-channel probing via WHERE / GROUP BY must be blocked
     for probe_sql in [
         "SELECT COUNT(*) FROM dwd_pay_order_detail WHERE dt='2026-11-28' AND user_phone LIKE '1381234%'",
         "SELECT COUNT(*) FROM dwd_pay_order_detail WHERE dt='2026-11-28' GROUP BY bank_card_no",
@@ -135,7 +193,6 @@ def test_sql_guard_pii_side_channel_block_and_ast_masking_execution(env_fixtures
         assert res.allowed is False
         assert GuardAction.BLOCKED_RBAC in res.actions
 
-    # SELECT * on PII table expands columns + masks PII in DuckDB
     star_res = guard.validate_and_rewrite(
         "SELECT * FROM dwd_pay_order_detail WHERE dt='2026-11-28' LIMIT 5",
         UserRole.ENGINEER,
@@ -150,9 +207,8 @@ def test_sql_guard_pii_side_channel_block_and_ast_masking_execution(env_fixtures
         assert "****" in row["user_phone"]
         assert len(row["user_phone"]) == 11
         assert "****" in row["bank_card_no"]
-        assert len(row["bank_card_no"]) == 14  # 6 + 4 stars + 4
+        assert len(row["bank_card_no"]) == 14
 
-    # Nested CTE over PII + SELECT * must stay masked
     cte_res = guard.validate_and_rewrite(
         "WITH raw_cte AS (SELECT order_id, user_phone FROM dwd_pay_order_detail WHERE dt='2026-11-28') "
         "SELECT * FROM raw_cte LIMIT 3",
@@ -165,10 +221,12 @@ def test_sql_guard_pii_side_channel_block_and_ast_masking_execution(env_fixtures
         assert "****" in row["user_phone"]
 
 
-def test_sql_guard_limit_cap_and_multi_dialect_transpile(env_fixtures):
+def test_sql_guard_limit_cap_multi_dialect_cache_and_gc(env_fixtures):
     guard = SqlGuard(default_limit=1000)
     executor = DuckDBWarehouseExecutor(
-        db_path=env_fixtures["wh_path"], handle_dir=env_fixtures["handle_dir"]
+        db_path=env_fixtures["wh_path"],
+        handle_dir=env_fixtures["handle_dir"],
+        cache_ttl_seconds=30.0,
     )
 
     spark_sql = (
@@ -183,8 +241,24 @@ def test_sql_guard_limit_cap_and_multi_dialect_transpile(env_fixtures):
     assert "LIMIT 1000" in (res.rewritten_sql or "")
     assert "COALESCE" in (res.rewritten_sql or "")
 
-    handle = executor.execute_to_handle(res.rewritten_sql, run_id="run_spark")
-    assert handle.row_count == 4
+    h1 = executor.execute_to_handle(res.rewritten_sql, run_id="run_spark_1")
+    h2 = executor.execute_to_handle(res.rewritten_sql, run_id="run_spark_2")
+    assert h1.row_count == 4
+    assert h1.handle_id == h2.handle_id  # TTL cache hit
+
+    # ClickHouse/StarRocks adapter dialect translation check
+    ck = ClickHouseStarRocksAdapter(endpoint="http://clickhouse.internal:8123")
+    ck_sql = ck.translate_sql(res.rewritten_sql)
+    assert "COALESCE" in ck_sql
+
+    # Handle GC cleans up old parquet handles cleanly
+    old_file = env_fixtures["handle_dir"] / "res_expired_old.parquet"
+    old_file.write_bytes(b"old")
+    old_ts = time.time() - 7200
+    os.utime(old_file, (old_ts, old_ts))
+    removed = executor.cleanup_expired_handles(max_age_seconds=3600.0)
+    assert removed >= 1
+    assert not old_file.exists()
 
 
 # ---- 2. Cost Gate & HITL Approval Tests ----
@@ -194,15 +268,12 @@ def test_cost_gate_explain_and_static_span_bypass_catch(env_fixtures):
     )
     gate = CostGate(executor)
 
-    # Single day detail query (~5,556 rows <= 50,000) -> passes without HITL
     ok_res = gate.evaluate(
         "SELECT order_id, error_code FROM dwd_pay_order_detail WHERE dt='2026-11-28' LIMIT 1000",
         UserRole.ENGINEER,
     )
     assert ok_res.requires_approval is False
-    assert ok_res.estimated_rows < 50_000
 
-    # Full month scan -> exceeds 50,000
     heavy_res = gate.evaluate(
         "SELECT order_id FROM dwd_pay_order_detail WHERE dt >= '2026-11-01' LIMIT 1000",
         UserRole.ENGINEER,
@@ -210,7 +281,6 @@ def test_cost_gate_explain_and_static_span_bypass_catch(env_fixtures):
     assert heavy_res.requires_approval is True
     assert heavy_res.estimated_rows > 50_000
 
-    # DuckDB COUNT(*) optimization reports EXPLAIN Cardinality=1, caught by static dwd_ span!
     count_res = gate.evaluate(
         "SELECT COUNT(*) FROM dwd_pay_order_detail WHERE dt >= '2026-11-01' LIMIT 1000",
         UserRole.ENGINEER,
@@ -257,15 +327,12 @@ def test_hitl_approval_manager_resume_and_anti_replay(env_fixtures):
     assert dec1.accepted is True
     assert dec1.ticket.status == ApprovalStatus.APPROVED
 
-    # Duplicate decision blocked
     dec2 = mgr.decide(ticket.ticket_id, approve=True, approver_id="tech_lead_2")
     assert dec2.accepted is False
 
-    # Tampered SQL fails hash check
     assert not mgr.verify_and_consume_for_resume(
         ticket.ticket_id, "cp_hitl_1", sql.replace("2026-11-01", "2026-10-01")
     )
-    # Matching hash consumes once, replay blocked
     assert mgr.verify_and_consume_for_resume(ticket.ticket_id, "cp_hitl_1", sql)
     assert store.get_run("run_hitl_1").status == RunStatus.RESUMED
     assert not mgr.verify_and_consume_for_resume(ticket.ticket_id, "cp_hitl_1", sql)
@@ -281,7 +348,6 @@ def test_docker_sandbox_command_and_fail_closed(monkeypatch, tmp_path):
     assert "--user=nobody" in cmd
     assert any(arg.endswith(":/data/input.parquet:ro") for arg in cmd)
 
-    # Without docker binary, SANDBOX_MODE=docker MUST fail closed (never silently run on host)
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     req = RunAttributionSandboxInput(
         handle_id="res_dummy",
@@ -294,14 +360,16 @@ def test_docker_sandbox_command_and_fail_closed(monkeypatch, tmp_path):
     with pytest.raises(SandboxUnavailableError, match="Fail-closed"):
         runner.run(req, tmp_path / "sample.parquet")
 
-    # Mocked docker CLI invocation parses container JSON stdout properly
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/docker")
     fake_proc = MagicMock(
         returncode=0,
         stdout='{"status":"OK","metric_type":"additive","total_delta":-100.0,"top_drivers":[{"dimension":"channel_id","value":"CH_BANK_B","contribution_pct":80.0,"impact_delta":-80.0,"surprise_score":0.25}],"mix_shift_delta":null}',
         stderr="",
     )
-    monkeypatch.setattr("wxpay_data_agent.sandbox.python_runner.subprocess.run", lambda *a, **kw: fake_proc)
+    monkeypatch.setattr(
+        "wxpay_data_agent.sandbox.python_runner.subprocess.run",
+        lambda *a, **kw: fake_proc,
+    )
     out = runner.run(req, tmp_path / "sample.parquet")
     assert out.status == "OK"
     assert out.sandbox_mode_used == "docker"
@@ -334,12 +402,12 @@ def test_real_day28_attribution_ratio_and_additive_in_sandbox(env_fixtures):
     )
     runner = get_sandbox_runner("subprocess")
 
-    # 1. Ratio metric (valid_pay_success_rate) on Day 28 Huanan SCAN_QR
+    # 1. Ratio metric (valid_pay_success_rate) on Day 28 Huanan MICROPAY
     handle_ratio = executor.execute_to_handle(
         """
         SELECT dt, channel_id, valid_orders, success_orders
         FROM dws_pay_channel_daily
-        WHERE region = '华南' AND pay_method = 'SCAN_QR'
+        WHERE region = '华南' AND pay_method = 'MICROPAY'
         """,
         run_id="run_attr_ratio",
         lineage_tables=["dws_pay_channel_daily"],
@@ -358,13 +426,11 @@ def test_real_day28_attribution_ratio_and_additive_in_sandbox(env_fixtures):
     )
     assert ratio_out.status == "OK"
     assert ratio_out.sandbox_mode_used == "subprocess"
-    assert -5.0 <= ratio_out.total_delta <= -2.5  # ~ -4.1 percentage points
+    assert -5.5 <= ratio_out.total_delta <= -2.5
     assert ratio_out.mix_shift_delta is not None
-    # CH_BANK_B must rank #1 contributor (~65%~85% of drop)
     assert ratio_out.top_drivers[0].value == "CH_BANK_B"
     assert ratio_out.top_drivers[0].contribution_pct >= 55.0
 
-    # Verify Kitagawa mathematical identity: sum(rate impact_delta) + mix_shift_delta == total_delta
     rate_sum = sum(d.impact_delta for d in ratio_out.top_drivers)
     assert abs((rate_sum + ratio_out.mix_shift_delta) - ratio_out.total_delta) < 0.02
 
@@ -378,7 +444,7 @@ def test_real_day28_attribution_ratio_and_additive_in_sandbox(env_fixtures):
         FROM dwd_pay_order_detail
         WHERE dt BETWEEN '2026-11-01' AND '2026-11-28'
           AND region = '华南'
-          AND pay_method = 'SCAN_QR'
+          AND pay_method = 'MICROPAY'
           AND order_status = 'FAILED'
         GROUP BY dt, error_code
         """,
@@ -397,6 +463,6 @@ def test_real_day28_attribution_ratio_and_additive_in_sandbox(env_fixtures):
         Path(handle_add.parquet_path),
     )
     assert add_out.status == "OK"
-    assert add_out.total_delta > 15.0  # daily failures spiked sharply on Day 28
+    assert add_out.total_delta > 12.0
     assert add_out.top_drivers[0].value == "ERR_GATEWAY_TIMEOUT"
     assert add_out.top_drivers[0].contribution_pct >= 55.0

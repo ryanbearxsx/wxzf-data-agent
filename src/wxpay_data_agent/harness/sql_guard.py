@@ -1,14 +1,14 @@
-"""Deterministic 5-rule sqlglot AST SQL Guardrail & PII Masking Rewriter.
+"""Deterministic 8-rule sqlglot AST SQL Guardrail, RLS Injector & PII Masking Rewriter.
 
-Enforces zero-trust static protection before any SQL touches DuckDB:
+Zero-trust static protection before any SQL touches DuckDB:
   1. Single read-only Select/Union statement (blocks multi-statement & all writes/DDL/PRAGMA)
-  2. Full-tree RBAC check across CTEs & subqueries (rejects analyst access to dwd_ or virtual tables)
-  3. Effective dt partition predicate check on every dwd_ table (blocks OR 1=1 / dt=dt / IS NOT NULL)
-  4. PII protection:
-     - Blocks unmasked PII columns in WHERE / JOIN / GROUP BY / HAVING / ORDER BY (side-channel guard)
-     - Expands SELECT * / alias.* over PII tables with explicit masked columns (or blocks opaque *)
-     - Rewrites PII projections in-place using AST masking expressions
-  5. Auto-injects or caps LIMIT and transpiles Spark/Hive/ClickHouse/PG -> DuckDB
+  2. Full-tree RBAC check across CTEs & subqueries (blocks dwd_ for analysts & virtual tables)
+  3. Effective dt partition check on every dwd_ table (blocks OR 1=1 / dt=dt / IS NOT NULL)
+  4. Static hallucinated-column check & allowed_values enum whitelist check
+  5. Unsafe 1:N raw JOIN blocker (prevents dwd_pay_order_detail JOIN dwd_refund_detail SUM inflation)
+  6. Row-Level Security (RLS) AST injection (e.g. region = '华南' for analyst_huanan)
+  7. PII protection: WHERE/GROUP BY side-channel block + SELECT * expansion + AST projection mask
+  8. Auto LIMIT 1000 injection/capping + Spark/Hive/ClickHouse/PG -> DuckDB transpilation
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from wxpay_data_agent.semantic.loader import SemanticManager
 
 _SUPPORTED_DIALECTS = {"duckdb", "spark", "hive", "clickhouse", "postgres"}
 
-# Any AST node of these types anywhere in the tree is immediately blocked as non-readonly
 _FORBIDDEN_WRITE_TYPES: tuple[type[exp.Expression], ...] = tuple(
     t
     for t in (
@@ -67,11 +66,12 @@ def _mask_expression(col_sql: str, strategy: str | None) -> exp.Expression:
     return sqlglot.parse_one(expr_sql, read="duckdb")
 
 
-def _extract_from_and_join_tables(
+def _extract_from_and_join_sources(
     select_node: exp.Select, cte_names: set[str]
-) -> dict[str, str]:
-    """Return mapping of lowercase alias_or_table_name -> physical lowercase table name."""
+) -> tuple[dict[str, str], bool]:
+    """Return (alias->physical_table_name, has_non_physical_or_cte_source)."""
     alias_map: dict[str, str] = {}
+    has_non_phys = False
     sources: list[exp.Expression] = []
     from_clause = select_node.args.get("from_")
     if from_clause is not None and from_clause.this is not None:
@@ -84,27 +84,13 @@ def _extract_from_and_join_tables(
         if isinstance(src, exp.Table):
             tbl_name = src.name.lower()
             if tbl_name in cte_names:
+                has_non_phys = True
                 continue
             alias = (src.alias_or_name or tbl_name).lower()
             alias_map[alias] = tbl_name
-    return alias_map
-
-
-def _has_opaque_subquery_source(select_node: exp.Select, cte_names: set[str]) -> bool:
-    sources: list[exp.Expression] = []
-    from_clause = select_node.args.get("from_")
-    if from_clause is not None and from_clause.this is not None:
-        sources.append(from_clause.this)
-    for join in select_node.args.get("joins") or []:
-        if join.this is not None:
-            sources.append(join.this)
-
-    for src in sources:
-        if isinstance(src, exp.Subquery):
-            return True
-        if isinstance(src, exp.Table) and src.name.lower() in cte_names:
-            return True
-    return False
+        elif isinstance(src, exp.Subquery):
+            has_non_phys = True
+    return alias_map, has_non_phys
 
 
 def _is_dt_column(node: exp.Expression | None, valid_aliases: set[str]) -> bool:
@@ -137,7 +123,6 @@ def _is_effective_dt_predicate(
             _is_effective_dt_predicate(node.right, valid_aliases)
         )
     if isinstance(node, exp.Or):
-        # Every OR branch MUST constrain dt to defeat 'WHERE 1=1 OR dt=...' bypasses
         return _is_effective_dt_predicate(node.left, valid_aliases) and (
             _is_effective_dt_predicate(node.right, valid_aliases)
         )
@@ -160,9 +145,7 @@ def _is_effective_dt_predicate(
     if isinstance(node, exp.In):
         if not _is_dt_column(node.this, valid_aliases):
             return False
-        has_exprs = bool(node.expressions)
-        has_query = node.args.get("query") is not None
-        return has_exprs or has_query
+        return bool(node.expressions) or node.args.get("query") is not None
 
     if isinstance(node, exp.Like):
         if not _is_dt_column(node.this, valid_aliases):
@@ -180,7 +163,10 @@ def _has_date_or_timestamp_expr(node: exp.Expression | None) -> bool:
     if node is None:
         return False
     return any(
-        isinstance(n, (exp.Interval, exp.DateAdd, exp.DateSub, exp.CurrentDate, exp.CurrentTimestamp))
+        isinstance(
+            n,
+            (exp.Interval, exp.DateAdd, exp.DateSub, exp.CurrentDate, exp.CurrentTimestamp),
+        )
         or (
             isinstance(n, exp.Cast)
             and n.to is not None
@@ -213,8 +199,35 @@ def _normalize_dt_date_expressions(stmt: exp.Expression) -> None:
                 )
 
 
+def _direct_children_columns(sel: exp.Select) -> list[exp.Column]:
+    """Collect Column nodes belonging directly to `sel`, excluding nested subqueries."""
+    cols: list[exp.Column] = []
+    stack: list[exp.Expression] = [
+        v
+        for k, v in sel.args.items()
+        if k != "with_"
+        for v in (v if isinstance(v, list) else [v])
+        if isinstance(v, exp.Expression)
+    ]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (exp.Select, exp.Subquery)):
+            # Do not descend into child Select/Subquery scopes
+            if isinstance(node, exp.Subquery) and node.this is not None:
+                continue
+            if node is not sel:
+                continue
+        if isinstance(node, exp.Column):
+            if not isinstance(node.this, exp.Star):
+                cols.append(node)
+            continue
+        for child in node.iter_expressions():
+            stack.append(child)
+    return cols
+
+
 class SqlGuard:
-    """5-rule deterministic AST SQL validator, PII masker, and multi-dialect transpiler."""
+    """8-rule deterministic AST validator, RLS injector, PII masker, & multi-dialect transpiler."""
 
     def __init__(
         self,
@@ -239,7 +252,7 @@ class SqlGuard:
                 error_message=f"Unsupported SQL dialect '{dialect}'; allowed: {sorted(_SUPPORTED_DIALECTS)}",
             )
 
-        # ---- Rule 1: Parse & enforce single read-only statement ----
+        # ---- Rule 1: Single read-only Select/Union statement ----
         try:
             parsed_list = [
                 s for s in sqlglot.parse(sql, read=src_dialect) if s is not None
@@ -279,7 +292,7 @@ class SqlGuard:
                     error_message=f"Write/admin SQL operation rejected: {type(node).__name__}",
                 )
 
-        # Normalize dialect -> DuckDB before semantic/AST transformations
+        # Transpile input dialect -> DuckDB before semantic AST transformations
         try:
             transpiled_sql = raw_stmt.sql(dialect="duckdb")
             stmt = sqlglot.parse_one(transpiled_sql, read="duckdb")
@@ -292,6 +305,7 @@ class SqlGuard:
             )
 
         policy = self.manager.get_policy(role)
+        catalog = self.manager.get_catalog()
         cte_names = {
             cte.alias_or_name.lower()
             for cte in stmt.find_all(exp.CTE)
@@ -333,7 +347,7 @@ class SqlGuard:
 
         # ---- Rule 3: Mandatory effective dt partition check on all dwd_ tables ----
         for sel in stmt.find_all(exp.Select):
-            alias_map = _extract_from_and_join_tables(sel, cte_names)
+            alias_map, _ = _extract_from_and_join_sources(sel, cte_names)
             dwd_aliases: set[str] = set()
             dwd_tables: list[str] = []
             for alias, physical_name in alias_map.items():
@@ -359,17 +373,182 @@ class SqlGuard:
                         ),
                     )
 
-        # ---- Rule 4: PII side-channel guard + SELECT * expansion + AST projection masking ----
-        actions: list[GuardAction] = []
-        mask_applied = False
+        # ---- Rule 4: Static Column Existence & Allowed-Values Enum Whitelist ----
+        for sel in stmt.find_all(exp.Select):
+            alias_map, has_non_phys = _extract_from_and_join_sources(sel, cte_names)
+            if not alias_map:
+                continue
 
-        # Process innermost Select nodes first so CTE outputs are already masked
+            table_cols_by_alias: dict[str, set[str]] = {}
+            all_phys_cols: set[str] = set()
+            allowed_values_map: dict[tuple[str, str], list[str]] = {}
+            unqualified_allowed: dict[str, list[str]] = {}
+
+            for alias, phys_name in alias_map.items():
+                meta = self.manager.get_table(phys_name)
+                if meta is None:
+                    continue
+                cols = {c.name.lower() for c in meta.columns}
+                table_cols_by_alias[alias] = cols
+                table_cols_by_alias[phys_name] = cols
+                all_phys_cols |= cols
+                for c in meta.columns:
+                    if c.allowed_values:
+                        allowed_values_map[(alias, c.name.lower())] = c.allowed_values
+                        allowed_values_map[(phys_name, c.name.lower())] = c.allowed_values
+                        unqualified_allowed[c.name.lower()] = c.allowed_values
+
+            select_aliases = {
+                e.alias.lower()
+                for e in sel.expressions
+                if isinstance(e, exp.Alias) and e.alias
+            }
+
+            # Check physical column names (skipping CTE/subquery-only or alias refs)
+            for col in _direct_children_columns(sel):
+                cname = col.name.lower()
+                tref = (col.table or "").lower()
+                if tref:
+                    if tref in table_cols_by_alias:
+                        valid_cols = table_cols_by_alias[tref]
+                        if cname not in valid_cols:
+                            return SqlGuardResult(
+                                allowed=False,
+                                actions=[GuardAction.BLOCKED_UNKNOWN_COLUMN],
+                                lineage_tables=referenced_tables,
+                                error_message=(
+                                    f"Unknown column '{tref}.{cname}'. Valid columns on "
+                                    f"{alias_map.get(tref, tref)}: {sorted(valid_cols)}"
+                                ),
+                            )
+                elif not has_non_phys and cname not in select_aliases:
+                    if cname not in all_phys_cols:
+                        return SqlGuardResult(
+                            allowed=False,
+                            actions=[GuardAction.BLOCKED_UNKNOWN_COLUMN],
+                            lineage_tables=referenced_tables,
+                            error_message=(
+                                f"Unknown column '{cname}'. Valid columns in {list(alias_map.values())}: {sorted(all_phys_cols)}"
+                            ),
+                        )
+
+            # Check WHERE literal constants against allowed_values whitelists
+            where_node = sel.args.get("where")
+            if where_node is not None:
+                for pred in where_node.find_all((exp.EQ, exp.In)):
+                    lhs = pred.left if isinstance(pred, exp.EQ) else pred.this
+                    if not isinstance(lhs, exp.Column):
+                        continue
+                    cname = lhs.name.lower()
+                    tref = (lhs.table or "").lower()
+                    whitelist = (
+                        allowed_values_map.get((tref, cname))
+                        if tref
+                        else unqualified_allowed.get(cname)
+                    )
+                    if not whitelist:
+                        continue
+
+                    literals: list[str] = []
+                    if isinstance(pred, exp.EQ) and isinstance(pred.right, exp.Literal) and pred.right.is_string:
+                        literals.append(str(pred.right.this))
+                    elif isinstance(pred, exp.In):
+                        for item in pred.expressions:
+                            if isinstance(item, exp.Literal) and item.is_string:
+                                literals.append(str(item.this))
+
+                    for lit in literals:
+                        if lit not in whitelist:
+                            syn_hint = catalog.entity_synonyms.get(lit)
+                            extra = f"（建议映射到 '{syn_hint}'）" if syn_hint else ""
+                            return SqlGuardResult(
+                                allowed=False,
+                                actions=[GuardAction.BLOCKED_INVALID_ENUM],
+                                lineage_tables=referenced_tables,
+                                error_message=(
+                                    f"Enum whitelist blocked: '{cname}' does not contain value '{lit}'{extra}. "
+                                    f"Allowed values: {whitelist}"
+                                ),
+                            )
+
+        # ---- Rule 5: Block unsafe un-aggregated 1:N raw JOIN + SUM ----
+        one_to_many_pairs = [
+            (r.left_table.lower(), r.right_table.lower(), r.warning or "1:N 关联禁止直接 JOIN 求和")
+            for r in catalog.relationships
+            if r.cardinality == "1:N"
+        ]
+        for sel in stmt.find_all(exp.Select):
+            alias_map, _ = _extract_from_and_join_sources(sel, cte_names)
+            phys_in_sel = set(alias_map.values())
+            has_sum = any(sel.find_all(exp.Sum))
+            if not has_sum:
+                continue
+            for left_t, right_t, warn_msg in one_to_many_pairs:
+                if left_t in phys_in_sel and right_t in phys_in_sel:
+                    return SqlGuardResult(
+                        allowed=False,
+                        actions=[GuardAction.BLOCKED_UNSAFE_JOIN],
+                        lineage_tables=referenced_tables,
+                        error_message=(
+                            f"Unsafe 1:N JOIN blocked: '{left_t}' and '{right_t}' cannot be directly "
+                            f"JOINed with SUM aggregation without pre-aggregating the N-side by order_id in a CTE. ({warn_msg})"
+                        ),
+                    )
+
+        actions: list[GuardAction] = []
+
+        # ---- Rule 6: Row-Level Security (RLS) AST auto-injection ----
+        if policy.row_filter:
+            rls_base_ast = sqlglot.parse_one(policy.row_filter, read="duckdb")
+            rls_cols = {
+                c.name.lower() for c in rls_base_ast.find_all(exp.Column)
+            }
+            rls_applied = False
+            for sel in stmt.find_all(exp.Select):
+                alias_map, _ = _extract_from_and_join_sources(sel, cte_names)
+                if not alias_map:
+                    continue
+                matching_aliases: list[str] = []
+                for alias, phys_name in alias_map.items():
+                    meta = self.manager.get_table(phys_name)
+                    if meta and rls_cols.issubset({c.name.lower() for c in meta.columns}):
+                        matching_aliases.append(alias)
+                if not matching_aliases:
+                    continue
+
+                target_alias = matching_aliases[0]
+                rls_ast = rls_base_ast.copy()
+                if len(alias_map) > 1:
+                    rls_ast = rls_ast.transform(
+                        lambda n: exp.Column(
+                            this=n.this, table=exp.to_identifier(target_alias)
+                        )
+                        if isinstance(n, exp.Column) and not n.table
+                        else n,
+                        copy=False,
+                    )
+
+                existing_where = sel.args.get("where")
+                if existing_where is None or existing_where.this is None:
+                    sel.set("where", exp.Where(this=rls_ast))
+                else:
+                    combined = exp.And(
+                        this=exp.Paren(this=existing_where.this),
+                        expression=exp.Paren(this=rls_ast),
+                    )
+                    existing_where.set("this", combined)
+                rls_applied = True
+
+            if rls_applied:
+                actions.append(GuardAction.REWRITTEN_RLS)
+
+        # ---- Rule 7: PII side-channel block + SELECT * expansion + AST projection mask ----
+        mask_applied = False
         select_nodes = list(stmt.find_all(exp.Select))
         select_nodes.reverse()
 
         for sel in select_nodes:
-            alias_map = _extract_from_and_join_tables(sel, cte_names)
-            # Build PII column lookup: {(alias_or_table, col_name): (table_meta, col_spec)}
+            alias_map, opaque_source = _extract_from_and_join_sources(sel, cte_names)
             pii_lookup: dict[tuple[str, str], tuple[TableModel, str | None]] = {}
             unqualified_pii: dict[str, tuple[TableModel, str | None]] = {}
             pii_tables_in_sel: list[tuple[str, TableModel]] = []
@@ -398,10 +577,9 @@ class SqlGuard:
                     pii_tables_in_sel.append((alias, meta))
 
             if not pii_tables_in_sel:
-                # Even without direct physical PII tables in this outer Select, block raw PII star over CTEs if unresolved
                 continue
 
-            # 4a. Side-channel guard: forbid raw PII columns in WHERE / JOIN ON / GROUP BY / HAVING / ORDER BY
+            # 7a. Side-channel guard
             non_proj_clauses: list[exp.Expression] = []
             for key in ("where", "group", "having", "order"):
                 clause = sel.args.get(key)
@@ -431,9 +609,8 @@ class SqlGuard:
                             ),
                         )
 
-            # 4b. Handle SELECT * / alias.* over PII tables
+            # 7b. SELECT * expansion & masking
             new_expressions: list[exp.Expression] = []
-            opaque_source = _has_opaque_subquery_source(sel, cte_names)
             for proj in sel.expressions:
                 star_target_alias: str | None = None
                 is_star = False
@@ -444,7 +621,6 @@ class SqlGuard:
                     star_target_alias = (proj.table or "").lower() or None
 
                 if is_star:
-                    # Determine which tables the star expands over
                     if star_target_alias is not None:
                         if star_target_alias not in alias_map:
                             if opaque_source:
@@ -458,7 +634,12 @@ class SqlGuard:
                             continue
                         target_pairs = [
                             (a, m)
-                            for a, m in [(star_target_alias, self.manager.get_table(alias_map[star_target_alias]))]
+                            for a, m in [
+                                (
+                                    star_target_alias,
+                                    self.manager.get_table(alias_map[star_target_alias]),
+                                )
+                            ]
                             if m is not None
                         ]
                     else:
@@ -495,7 +676,6 @@ class SqlGuard:
                                     sqlglot.parse_one(col_ref, read="duckdb")
                                 )
                 else:
-                    # 4c. Rewrite explicit PII columns inside this projection expression
                     if policy.force_pii_masking:
                         replaced = self._rewrite_pii_in_projection(
                             proj, pii_lookup, unqualified_pii
@@ -511,7 +691,7 @@ class SqlGuard:
         if mask_applied:
             actions.append(GuardAction.REWRITTEN_MASK)
 
-        # ---- Rule 5: Auto-inject or cap LIMIT on outermost query ----
+        # ---- Rule 8: Auto-inject or cap LIMIT on outermost query ----
         limit_node = stmt.args.get("limit")
         if limit_node is None:
             stmt.limit(self.default_limit, copy=False)

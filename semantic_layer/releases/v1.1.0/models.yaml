@@ -1,0 +1,763 @@
+﻿version: "v1.1.0"
+
+entity_synonyms:
+  深分: 华南
+  广深: 华南
+  深圳: 华南
+  广州: 华南
+  广东: 华南
+  华南区: 华南
+  上海: 华东
+  江浙沪: 华东
+  华东区: 华东
+  北京: 华北
+  华北区: 华北
+  成都: 西南
+  重庆: 西南
+  西南区: 西南
+  武汉: 华中
+  华中区: 华中
+  付款码: MICROPAY
+  扫码: MICROPAY
+  扫码支付: MICROPAY
+  刷卡: MICROPAY
+  小程序: JSAPI
+  小程序支付: JSAPI
+  公众号支付: JSAPI
+  Native扫码: NATIVE
+  二维码扫码: NATIVE
+  app支付: APP
+  App支付: APP
+  直连商户: DIRECT
+  服务商: ISV
+  间连商户: ISV
+  工行: CH_BANK_A
+  工商银行: CH_BANK_A
+  建行: CH_BANK_B
+  建设银行: CH_BANK_B
+  招行: CH_BANK_C
+  招商银行: CH_BANK_C
+  网联: CH_NETS_UNION
+  支付成功率: valid_pay_success_rate
+  有效支付成功率: valid_pay_success_rate
+  成功率: valid_pay_success_rate
+  转化率: valid_pay_success_rate
+  净交易额: net_gmv
+  净成交额: net_gmv
+  毛交易额: gross_gmv
+  交易额: net_gmv
+  用户实付: actual_pay_amount
+  实付金额: actual_pay_amount
+  立减金: coupon_discount_amount
+  优惠补贴: coupon_discount_amount
+  退款金额: refund_amount
+  退款率: refund_rate
+
+tables:
+  - name: dws_pay_channel_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: true
+    description: 微信支付交易与通道日汇总宽表（母表），按日期、地区、支付产品（MICROPAY/JSAPI/NATIVE/APP）、银行通道聚合有效单量、成功单量、风控拦截单量、毛GMV、立减金、用户实付、账务日退款与净GMV，以及交易归属日退款口径。
+    partition_column: dt
+    primary_keys: [dt, region, pay_method, channel_id]
+    aliases: [渠道日汇总宽表, 支付大盘宽表, 成功率汇总表, 通道日报母表]
+    columns:
+      - name: dt
+        data_type: VARCHAR
+        description: 交易/账务日期（YYYY-MM-DD，范围 2026-11-01 至 2026-11-30）
+        is_pk: true
+        is_partition: true
+      - name: region
+        data_type: VARCHAR
+        description: 业务大区
+        is_pk: true
+        allowed_values: [华南, 华东, 华北, 西南, 华中]
+      - name: pay_method
+        data_type: VARCHAR
+        description: 微信支付产品场景编码（MICROPAY付款码/JSAPI小程序/NATIVE扫码/APP）
+        is_pk: true
+        allowed_values: [MICROPAY, JSAPI, NATIVE, APP]
+      - name: channel_id
+        data_type: VARCHAR
+        description: 银行/网联通道编码
+        is_pk: true
+        is_fk: true
+        allowed_values: [CH_BANK_A, CH_BANK_B, CH_BANK_C, CH_NETS_UNION]
+      - name: total_orders
+        data_type: BIGINT
+        description: 总发起支付订单数（含 USER_CANCELLED，算成功率不可直接作分母）
+      - name: valid_orders
+        data_type: HUGEINT
+        description: 有效支付订单数（已剔除 USER_CANCELLED）
+      - name: success_orders
+        data_type: HUGEINT
+        description: 支付成功订单数
+      - name: risk_blocked_orders
+        data_type: BIGINT
+        description: 风控策略 BLOCK 拦截订单数
+      - name: gross_gmv
+        data_type: DOUBLE
+        description: 订单面额毛交易额（元）
+      - name: coupon_discount_amount
+        data_type: DOUBLE
+        description: 营销立减金优惠补贴金额（元）
+      - name: actual_pay_amount
+        data_type: DOUBLE
+        description: 用户实际扣款金额（gross_gmv - coupon_discount_amount，元）
+      - name: refund_amount
+        data_type: DOUBLE
+        description: 账务发生日口径成功退款金额（按退款实际发生日 r.dt 统计，元）
+      - name: net_gmv
+        data_type: DOUBLE
+        description: 账务日口径净交易额（gross_gmv - refund_amount，元）
+      - name: tx_cohort_refund_amount
+        data_type: DOUBLE
+        description: 交易归属日口径累计退款（按原支付单日期 r.pay_dt 归属统计，含隔日退款，元）
+
+  - name: ads_merchant_gmv_daily
+    layer: ads
+    status: active
+    grain: daily
+    is_physical: true
+    description: 商户经营日应用表（子表），按日期、商户、地区、行业、直连/服务商模式聚合有效订单、成功订单、毛GMV、立减金、实付额与净GMV，专用于行业、商户排名及服务商模式分析。
+    partition_column: dt
+    primary_keys: [dt, merchant_id]
+    aliases: [商户经营看板表, 商户GMV日表, 行业交易汇总表, 直连服务商看板]
+    columns:
+      - name: dt
+        data_type: VARCHAR
+        description: 交易日期（YYYY-MM-DD）
+        is_pk: true
+        is_partition: true
+      - name: merchant_id
+        data_type: VARCHAR
+        description: 商户编码
+        is_pk: true
+        is_fk: true
+      - name: region
+        data_type: VARCHAR
+        description: 商户所属大区
+        allowed_values: [华南, 华东, 华北, 西南, 华中]
+      - name: industry
+        data_type: VARCHAR
+        description: 商户行业类目
+        allowed_values: [餐饮, 零售, 交通出行, 医疗健康, 生活服务, 电商]
+      - name: merchant_mode
+        data_type: VARCHAR
+        description: 商户接入模式（DIRECT 直连商户 / ISV 服务商间连）
+        allowed_values: [DIRECT, ISV]
+      - name: valid_orders
+        data_type: HUGEINT
+        description: 有效订单数
+      - name: success_orders
+        data_type: HUGEINT
+        description: 成功订单数
+      - name: gross_gmv
+        data_type: DOUBLE
+        description: 订单面额毛 GMV（元）
+      - name: coupon_discount_amount
+        data_type: DOUBLE
+        description: 立减金优惠总额（元）
+      - name: actual_pay_amount
+        data_type: DOUBLE
+        description: 用户实付总额（元）
+      - name: refund_amount
+        data_type: DOUBLE
+        description: 账务日退款金额（元）
+      - name: net_gmv
+        data_type: DOUBLE
+        description: 净交易额（元）
+
+  - name: dim_merchant_channel
+    layer: dim
+    status: active
+    grain: dim
+    is_physical: true
+    description: 商户与通道维度表，包含行业、地区、直连/服务商模式（merchant_mode/isv_id）、默认签约通道、费率与商户结算账号（settlement_account 为 PII 敏感列，AST 自动脱敏）。
+    partition_column: null
+    primary_keys: [merchant_id]
+    aliases: [商户维表, 通道维表, 服务商商户关系表]
+    columns:
+      - name: merchant_id
+        data_type: VARCHAR
+        description: 商户唯一编码
+        is_pk: true
+      - name: merchant_name
+        data_type: VARCHAR
+        description: 商户名称
+      - name: industry
+        data_type: VARCHAR
+        description: 商户行业
+        allowed_values: [餐饮, 零售, 交通出行, 医疗健康, 生活服务, 电商]
+      - name: region
+        data_type: VARCHAR
+        description: 所属大区
+        allowed_values: [华南, 华东, 华北, 西南, 华中]
+      - name: merchant_mode
+        data_type: VARCHAR
+        description: 直连或服务商间连模式
+        allowed_values: [DIRECT, ISV]
+      - name: isv_id
+        data_type: VARCHAR
+        description: 所属服务商编码（DIRECT 为 NONE）
+        allowed_values: [NONE, ISV_001, ISV_002, ISV_003, ISV_004, ISV_005]
+      - name: settlement_account
+        data_type: VARCHAR
+        description: 商户银行结算账号（高敏 PII，必须脱敏）
+        is_pii: true
+        mask_strategy: keep_6_last_4
+      - name: channel_id
+        data_type: VARCHAR
+        description: 默认签约通道编码
+        allowed_values: [CH_BANK_A, CH_BANK_B, CH_BANK_C, CH_NETS_UNION]
+      - name: channel_name
+        data_type: VARCHAR
+        description: 银行通道中文名
+        allowed_values: [工行直连通道, 建行聚合通道, 招行快捷通道, 网联清算通道]
+      - name: fee_rate
+        data_type: DOUBLE
+        description: 通道结算费率
+
+  - name: dwd_pay_order_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: true
+    description: 支付交易原子明细底表（父表，按 dt 分区）。含订单终态、失败错误码 error_code、订单金额、立减金、实付额及手机号/银行卡号 PII。普通分析员禁查；研发顺血缘穿透查错误码需必带 dt 分区。
+    partition_column: dt
+    primary_keys: [order_id]
+    aliases: [支付流水明细表, 交易明细父表, 订单错误码底表]
+    columns:
+      - name: order_id
+        data_type: VARCHAR
+        description: 支付单号
+        is_pk: true
+      - name: dt
+        data_type: VARCHAR
+        description: 交易日期分区（YYYY-MM-DD，查询本表必带）
+        is_partition: true
+      - name: merchant_id
+        data_type: VARCHAR
+        description: 商户编码
+        is_fk: true
+      - name: region
+        data_type: VARCHAR
+        description: 交易大区
+        allowed_values: [华南, 华东, 华北, 西南, 华中]
+      - name: pay_method
+        data_type: VARCHAR
+        description: 微信支付产品编码
+        allowed_values: [MICROPAY, JSAPI, NATIVE, APP]
+      - name: channel_id
+        data_type: VARCHAR
+        description: 通道编码
+        allowed_values: [CH_BANK_A, CH_BANK_B, CH_BANK_C, CH_NETS_UNION]
+      - name: order_status
+        data_type: VARCHAR
+        description: 订单终态
+        allowed_values: [SUCCESS, FAILED, USER_CANCELLED]
+      - name: error_code
+        data_type: VARCHAR
+        description: 失败原因错误码
+        allowed_values: [OK, ERR_USER_CANCEL, ERR_INSUFFICIENT_BALANCE, ERR_CHANNEL_BUSY, ERR_RISK_BLOCKED, ERR_GATEWAY_TIMEOUT]
+      - name: order_amount
+        data_type: DOUBLE
+        description: 订单面额（元）
+      - name: coupon_discount_amount
+        data_type: DOUBLE
+        description: 立减金优惠金额（元）
+      - name: actual_pay_amount
+        data_type: DOUBLE
+        description: 用户实际支付金额（元）
+      - name: user_phone
+        data_type: VARCHAR
+        description: 付款用户手机号（高敏 PII，必须 AST 脱敏）
+        is_pii: true
+        mask_strategy: keep_3_last_4
+      - name: bank_card_no
+        data_type: VARCHAR
+        description: 付款银行卡号（高敏 PII，必须 AST 脱敏）
+        is_pii: true
+        mask_strategy: keep_6_last_4
+      - name: created_at
+        data_type: VARCHAR
+        description: 创建时间戳
+
+  - name: dwd_refund_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: true
+    description: 退款与差错明细底表（父表，按退款实际发生日 dt 分区，同时记录原订单支付日 pay_dt）。支持隔日退款对账口径与 1:N 多笔部分退款，禁与支付单直接 JOIN 求和。
+    partition_column: dt
+    primary_keys: [refund_id]
+    aliases: [退款明细父表, 隔日退款流水表]
+    columns:
+      - name: refund_id
+        data_type: VARCHAR
+        description: 退款流水号
+        is_pk: true
+      - name: order_id
+        data_type: VARCHAR
+        description: 原支付单号（N:1）
+        is_fk: true
+      - name: dt
+        data_type: VARCHAR
+        description: 退款实际账务发生日期分区（YYYY-MM-DD，查询必带）
+        is_partition: true
+      - name: pay_dt
+        data_type: VARCHAR
+        description: 关联原支付订单的交易日期（用于交易日归属口径对账）
+      - name: refund_amount
+        data_type: DOUBLE
+        description: 退款金额（元）
+      - name: refund_reason
+        data_type: VARCHAR
+        description: 退款原因
+        allowed_values: [用户申请退款, 商品缺货, 重复支付退款, 服务取消]
+      - name: refund_status
+        data_type: VARCHAR
+        description: 退款终态
+        allowed_values: [REFUNDED]
+
+  - name: dwd_risk_intercept_log
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: true
+    description: 支付风控拦截日志（父表，按 dt 分区），记录命中的风控规则 risk_rule_id 与处置动作 BLOCK/CHALLENGE。
+    partition_column: dt
+    primary_keys: [log_id]
+    aliases: [风控拦截日志父表, 风控规则明细]
+    columns:
+      - name: log_id
+        data_type: VARCHAR
+        description: 风控日志主键
+        is_pk: true
+      - name: order_id
+        data_type: VARCHAR
+        description: 关联订单号
+        is_fk: true
+      - name: dt
+        data_type: VARCHAR
+        description: 日期分区（YYYY-MM-DD，查询必带）
+        is_partition: true
+      - name: merchant_id
+        data_type: VARCHAR
+        description: 商户编码
+        is_fk: true
+      - name: region
+        data_type: VARCHAR
+        description: 大区
+        allowed_values: [华南, 华东, 华北, 西南, 华中]
+      - name: risk_rule_id
+        data_type: VARCHAR
+        description: 风控规则编号
+        allowed_values: [RISK_RULE_01, RISK_RULE_02, RISK_RULE_03, RISK_RULE_05, RISK_RULE_09]
+      - name: intercept_action
+        data_type: VARCHAR
+        description: 拦截动作
+        allowed_values: [BLOCK, CHALLENGE]
+
+  # ---- 50 张虚拟干扰表目录（全部通过 status/grain 诚实参与选表，不依赖 is_physical 作弊）----
+  - name: dwd_pay_order_detail_bak_2025
+    layer: dwd
+    status: deprecated
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: "[已归档历史备份] 2025年支付流水冷备快照表，禁止用于近期经营分析。"
+    aliases: [历史备份交易表]
+  - name: dws_pay_channel_hourly
+    layer: dws
+    status: draft
+    grain: hourly
+    is_physical: false
+    partition_column: dt
+    description: 支付通道小时级准实时监控草稿表（未做隔日退款与对账口径修正）。
+    aliases: [小时级通道监控]
+  - name: ads_pay_channel_summary_v1
+    layer: ads
+    status: deprecated
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: "[已下线旧版] V1 老口径通道汇总表，未剔除用户取消单，已由 dws_pay_channel_daily 替代。"
+    aliases: [老版通道汇总]
+  - name: dwd_pay_refund_apply_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 商户发起退款申请的工单流水表（含未成功退回的申请，非实退流水）。
+    aliases: [退款申请流水]
+  - name: dwd_pay_order_raw_ods
+    layer: dwd
+    status: deprecated
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 支付网关原始报文未清洗贴源表，字段为 JSON 原始串。
+    aliases: [支付原始贴源表]
+  - name: dws_pay_success_rate_legacy
+    layer: dws
+    status: deprecated
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: "[已废弃] 早期未区分通道与错误码的粗粒度成功率过渡表。"
+    aliases: [废弃成功率表]
+  - name: dim_merchant_channel_snapshot_2025
+    layer: dim
+    status: deprecated
+    grain: dim
+    is_physical: false
+    description: "[历史封存] 2025年末商户通道费率静态快照，非当前有效配置。"
+    aliases: [商户维表历史快照]
+  - name: ads_merchant_gmv_monthly
+    layer: ads
+    status: active
+    grain: monthly
+    is_physical: false
+    description: 商户月度账单聚合视图（仅月初生成上月数据，不支持按天趋势）。
+    aliases: [商户GMV月表]
+
+  # 营销发券与立减金域 (11)
+  - name: dwd_coupon_issue_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 微信支付代金券/立减金发券明细表（记录领券用户与批次）。
+    aliases: [发券明细表]
+  - name: dwd_coupon_redeem_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 商品券与立减金核销明细表（含核销时间、优惠金额、门店）。
+    aliases: [核销明细表]
+  - name: dwd_coupon_batch_config
+    layer: dwd
+    status: active
+    grain: dim
+    is_physical: false
+    description: 商品券批次与阶梯优惠预算配置明细表。
+    aliases: [券批次配置]
+  - name: dws_coupon_roi_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 营销补贴投入产出比（ROI）与核销率日汇总表。
+    aliases: [营销核销汇总]
+  - name: ads_coupon_campaign_effect
+    layer: ads
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 品牌大促发券拉新与复购效果评估应用表。
+    aliases: [营销活动效果表]
+  - name: dwd_merchant_voucher_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 服务商制券与商家券发放流水明细。
+    aliases: [商家券流水]
+  - name: dws_voucher_burn_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 每日营销券资金消耗与核销金额统计表。
+    aliases: [券消耗日表]
+  - name: dim_coupon_activity
+    layer: dim
+    status: active
+    grain: dim
+    is_physical: false
+    description: 营销活动元数据与券模板维度表。
+    aliases: [活动维表]
+  - name: dwd_redpacket_send_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 社交红包与企业红包发放拆封明细表。
+    aliases: [红包明细表]
+  - name: dws_marketing_subsidy_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 平台补贴与商户联合补贴分摊日汇总表。
+    aliases: [营销补贴汇总]
+  - name: ads_user_coupon_retention
+    layer: ads
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 领券用户 7日/30日留存分析看板表。
+    aliases: [领券留存表]
+
+  # 清结算与对账分账域 (11)
+  - name: dwd_settlement_batch_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 银行打款结算批次与商户划款明细表（T+1 清算）。
+    aliases: [结算打款明细]
+  - name: dwd_clearing_reconcile_diff
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 内部交易流水与银行对账单长短款差异明细表。
+    aliases: [对账差错明细]
+  - name: dwd_split_bill_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 平台抽佣、服务商分账与二级商户分账流水表。
+    aliases: [分账流水表]
+  - name: dws_settlement_recon_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 每日清结算平账率与在途资金日汇总表。
+    aliases: [清结算日汇总]
+  - name: dws_channel_fee_cost_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 银行通道手续费成本与净收入日核算表。
+    aliases: [通道成本汇总]
+  - name: ads_clearing_delay_monitor
+    layer: ads
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: T+1 清算延误与挂账超期监控看板表。
+    aliases: [清算延迟监控]
+  - name: dwd_bank_recon_file_log
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 外部银行SFTP对账文件拉取与解析状态日志表。
+    aliases: [对账文件日志]
+  - name: dws_merchant_payout_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 商户提现与自动结算到账日汇总表。
+    aliases: [商户出款汇总]
+  - name: dim_clearing_bank_account
+    layer: dim
+    status: active
+    grain: dim
+    is_physical: false
+    description: 平台备付金银行虚拟户与清算账号维表。
+    aliases: [清算银行户维表]
+  - name: dwd_chargeback_dispute_detail
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 银行卡拒付、调单与盗刷争议处理明细表。
+    aliases: [拒付争议明细]
+  - name: ads_finance_ledger_daily
+    layer: ads
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 财务总账科目日终核对报表。
+    aliases: [财务总账报表]
+
+  # 商户进件与风控黑名单域 (10)
+  - name: dim_merchant_onboarding
+    layer: dim
+    status: active
+    grain: dim
+    is_physical: false
+    description: 商户入驻进件状态、营业执照资质与费率档位维表。
+    aliases: [商户进件维表]
+  - name: dwd_merchant_kyc_audit_log
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 商户实名认证与法人KYC人工审核流水表。
+    aliases: [商户KYC审核日志]
+  - name: dwd_risk_blacklist_hit_log
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 涉赌涉诈账号与设备黑名单命中流水表。
+    aliases: [黑名单命中日志]
+  - name: dwd_device_fingerprint_log
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 支付终端设备指纹、IP与地理围栏采集日志。
+    aliases: [设备指纹日志]
+  - name: dws_risk_strategy_hit_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 各风控规则日触发次数与误杀申诉率汇总表。
+    aliases: [风控策略日报]
+  - name: ads_merchant_fraud_score
+    layer: ads
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 商户欺诈风险评分与异常套现预警榜。
+    aliases: [商户风险评分表]
+  - name: dim_risk_rule_catalog
+    layer: dim
+    status: active
+    grain: dim
+    is_physical: false
+    description: 风控规则引擎策略编码、阈值说明与负责人字典表。
+    aliases: [风控规则字典]
+  - name: dwd_aml_suspicious_tx_log
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 反洗钱大额可疑交易监测上报流水表。
+    aliases: [反洗钱可疑交易]
+  - name: dws_account_freeze_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 商户资金冻结与解冻日统计汇总表。
+    aliases: [账户冻结汇总]
+  - name: ads_channel_risk_profile
+    layer: ads
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 通道级风险欺诈率与拒付率画像表。
+    aliases: [通道风险画像]
+
+  # 跨境汇款与资金合规域 (10)
+  - name: dwd_crossborder_fx_order
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 跨境购汇与外币收单交易明细流水表。
+    aliases: [跨境外汇交易]
+  - name: dwd_customs_declare_log
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 跨境电商三单对碰与海关推单报关日志表。
+    aliases: [海关推单日志]
+  - name: dws_crossborder_gmv_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 跨境支付按币种和国家汇总的日交易额表。
+    aliases: [跨境GMV汇总]
+  - name: ads_fx_spread_revenue
+    layer: ads
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 外汇牌价点差收益分析应用表。
+    aliases: [汇兑收益表]
+  - name: dim_currency_exchange_rate
+    layer: dim
+    status: active
+    grain: dim
+    is_physical: false
+    description: 每日多币种中间价与牌价维度表。
+    aliases: [汇率维表]
+  - name: dwd_pboc_compliance_report
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 央行网联监管合规报送原始流水表。
+    aliases: [监管报送流水]
+  - name: dws_reserve_fund_daily
+    layer: dws
+    status: active
+    grain: daily
+    is_physical: false
+    partition_column: dt
+    description: 支付备付金集中存管日余额与头寸表。
+    aliases: [备付金汇总表]
+  - name: ads_regulatory_audit_summary
+    layer: ads
+    status: active
+    grain: monthly
+    is_physical: false
+    description: 监管合规检查月度与季度摘要看板表。
+    aliases: [合规审计摘要]
+  - name: dwd_overseas_merchant_settle
+    layer: dwd
+    status: active
+    grain: detail
+    is_physical: false
+    partition_column: dt
+    description: 海外境外商户多币种结算打款明细表。
+    aliases: [境外商户结算]
+  - name: dim_country_payment_corridor
+    layer: dim
+    status: active
+    grain: dim
+    is_physical: false
+    description: 全球支付通道国家与本地钱包支持维表。
+    aliases: [境外支付通道维表]
+

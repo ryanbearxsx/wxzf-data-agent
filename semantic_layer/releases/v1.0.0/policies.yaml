@@ -4,6 +4,16 @@ policies:
     allow_lineage_drilldown_to_dwd: false
     force_pii_masking: true
     require_dt_partition_on_dwd: true
+    row_filter: null
+    explain_row_approval_threshold: null
+    allow_hitl_approval: false
+
+  - role: analyst_huanan
+    allowed_layers: [dws, ads, dim]
+    allow_lineage_drilldown_to_dwd: false
+    force_pii_masking: true
+    require_dt_partition_on_dwd: true
+    row_filter: "region = '华南'"
     explain_row_approval_threshold: null
     allow_hitl_approval: false
 
@@ -12,5 +22,6 @@ policies:
     allow_lineage_drilldown_to_dwd: true
     force_pii_masking: true
     require_dt_partition_on_dwd: true
+    row_filter: null
     explain_row_approval_threshold: 50000
     allow_hitl_approval: true

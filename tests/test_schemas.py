@@ -48,5 +48,5 @@ def test_controlled_sql_requires_non_empty_sql():
 
 
 def test_enums_match_spec():
-    assert {r.value for r in UserRole} == {"analyst", "engineer"}
+    assert {r.value for r in UserRole} == {"analyst", "analyst_huanan", "engineer"}
     assert {m.value for m in MetricType} == {"additive", "ratio"}

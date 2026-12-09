@@ -1,4 +1,4 @@
-"""wxpay-data-agent 统一契约导出入口。"""
+"""统一导出 wxpay-data-agent 全系统共享的 Pydantic v2 契约模型。"""
 
 from wxpay_data_agent.schemas.common import (
     ApprovalStatus,
@@ -10,7 +10,9 @@ from wxpay_data_agent.schemas.common import (
     RunStatus,
     SimDecision,
     SqlExecutionStatus,
+    TableGrain,
     TableLayer,
+    TableStatus,
     UserRole,
 )
 from wxpay_data_agent.schemas.runtime import (
@@ -26,10 +28,12 @@ from wxpay_data_agent.schemas.runtime import (
     TraceSpan,
 )
 from wxpay_data_agent.schemas.semantic import (
+    ColumnLineageEdge,
     ColumnSpec,
     JoinRelationship,
     LineageEdge,
     MetricDef,
+    MetricTableBinding,
     RolePolicy,
     SemanticCatalog,
     TableModel,
@@ -61,6 +65,7 @@ __all__ = [
     "ApprovalStatus",
     "ApprovalTicket",
     "CatalogHit",
+    "ColumnLineageEdge",
     "ColumnSpec",
     "ColumnSummary",
     "DimensionDriver",
@@ -77,6 +82,7 @@ __all__ = [
     "MemoryRecord",
     "MemoryScope",
     "MetricDef",
+    "MetricTableBinding",
     "MetricType",
     "RecallMemoryInput",
     "RecallMemoryOutput",
@@ -101,8 +107,10 @@ __all__ = [
     "StepCheckpoint",
     "SubTaskHypothesis",
     "SubagentBranchBrief",
+    "TableGrain",
     "TableLayer",
     "TableModel",
+    "TableStatus",
     "TraceSpan",
     "UserRole",
 ]

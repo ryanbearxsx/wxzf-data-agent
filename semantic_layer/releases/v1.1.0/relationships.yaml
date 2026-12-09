@@ -1,0 +1,121 @@
+relationships:
+  - left_table: dwd_pay_order_detail
+    right_table: dwd_refund_detail
+    join_keys: [order_id]
+    cardinality: "1:N"
+    warning: "一笔支付单可能对应 2~3 笔部分退款且含隔日退款。禁止直接 JOIN 后对 order_amount 求和，必须先按 order_id 预聚合 dwd_refund_detail 再 LEFT JOIN。"
+
+  - left_table: dwd_pay_order_detail
+    right_table: dwd_risk_intercept_log
+    join_keys: [order_id]
+    cardinality: "1:N"
+    warning: "需按 order_id 过滤 intercept_action='BLOCK' 或先按 order_id 去重聚合。"
+
+  - left_table: dwd_pay_order_detail
+    right_table: dim_merchant_channel
+    join_keys: [merchant_id]
+    cardinality: "N:1"
+
+  - left_table: ads_merchant_gmv_daily
+    right_table: dim_merchant_channel
+    join_keys: [merchant_id]
+    cardinality: "N:1"
+
+lineage_edges:
+  - parent_table: dwd_pay_order_detail
+    child_table: dws_pay_channel_daily
+    transform_summary: "按 dt/region/pay_method/channel_id 聚合有效单、成功单、毛GMV、立减金与用户实付"
+
+  - parent_table: dwd_refund_detail
+    child_table: dws_pay_channel_daily
+    transform_summary: "分别按退款发生日 r.dt 与原支付日 r.pay_dt 聚合账务日退款与交易归属日退款（防 1:N 算重）"
+
+  - parent_table: dwd_risk_intercept_log
+    child_table: dws_pay_channel_daily
+    transform_summary: "按 order_id 去重统计 BLOCK 拦截笔数 risk_blocked_orders"
+
+  - parent_table: dwd_pay_order_detail
+    child_table: ads_merchant_gmv_daily
+    transform_summary: "按 dt/merchant_id 聚合有效单、成功单、毛GMV、立减金与用户实付"
+
+  - parent_table: dwd_refund_detail
+    child_table: ads_merchant_gmv_daily
+    transform_summary: "按退款发生日 r.dt 关联商户扣减计算商户账务日 net_gmv"
+
+  - parent_table: dim_merchant_channel
+    child_table: ads_merchant_gmv_daily
+    transform_summary: "补齐商户 region、industry 与 merchant_mode 属性"
+
+# 字段级血缘有向边（Column-Level Lineage）：支撑指标与字段级可信证据链溯源
+column_lineage:
+  - target_table: dws_pay_channel_daily
+    target_column: valid_orders
+    source_table: dwd_pay_order_detail
+    source_column: order_status
+    expression: "SUM(CASE WHEN order_status <> 'USER_CANCELLED' THEN 1 ELSE 0 END)"
+
+  - target_table: dws_pay_channel_daily
+    target_column: success_orders
+    source_table: dwd_pay_order_detail
+    source_column: order_status
+    expression: "SUM(CASE WHEN order_status = 'SUCCESS' THEN 1 ELSE 0 END)"
+
+  - target_table: dws_pay_channel_daily
+    target_column: gross_gmv
+    source_table: dwd_pay_order_detail
+    source_column: order_amount
+    expression: "ROUND(SUM(CASE WHEN order_status = 'SUCCESS' THEN order_amount ELSE 0 END), 2)"
+
+  - target_table: dws_pay_channel_daily
+    target_column: coupon_discount_amount
+    source_table: dwd_pay_order_detail
+    source_column: coupon_discount_amount
+    expression: "ROUND(SUM(CASE WHEN order_status = 'SUCCESS' THEN coupon_discount_amount ELSE 0 END), 2)"
+
+  - target_table: dws_pay_channel_daily
+    target_column: actual_pay_amount
+    source_table: dwd_pay_order_detail
+    source_column: actual_pay_amount
+    expression: "ROUND(SUM(CASE WHEN order_status = 'SUCCESS' THEN actual_pay_amount ELSE 0 END), 2)"
+
+  - target_table: dws_pay_channel_daily
+    target_column: refund_amount
+    source_table: dwd_refund_detail
+    source_column: refund_amount
+    expression: "ROUND(SUM(refund_amount) FILTER (WHERE refund_status='REFUNDED') GROUP BY r.dt, 2)"
+
+  - target_table: dws_pay_channel_daily
+    target_column: tx_cohort_refund_amount
+    source_table: dwd_refund_detail
+    source_column: pay_dt
+    expression: "ROUND(SUM(refund_amount) FILTER (WHERE refund_status='REFUNDED') GROUP BY r.pay_dt, 2)"
+
+  - target_table: dws_pay_channel_daily
+    target_column: net_gmv
+    source_table: dws_pay_channel_daily
+    source_column: gross_gmv
+    expression: "ROUND(gross_gmv - refund_amount, 2)"
+
+  - target_table: dws_pay_channel_daily
+    target_column: net_gmv
+    source_table: dws_pay_channel_daily
+    source_column: refund_amount
+    expression: "ROUND(gross_gmv - refund_amount, 2)"
+
+  - target_table: dws_pay_channel_daily
+    target_column: risk_blocked_orders
+    source_table: dwd_risk_intercept_log
+    source_column: intercept_action
+    expression: "COUNT(DISTINCT CASE WHEN intercept_action = 'BLOCK' THEN order_id END)"
+
+  - target_table: ads_merchant_gmv_daily
+    target_column: net_gmv
+    source_table: dwd_pay_order_detail
+    source_column: order_amount
+    expression: "ROUND(gross_gmv - accounting_date_refund_amount, 2)"
+
+  - target_table: ads_merchant_gmv_daily
+    target_column: merchant_mode
+    source_table: dim_merchant_channel
+    source_column: merchant_mode
+    expression: "JOIN ON ads_merchant_gmv_daily.merchant_id = dim_merchant_channel.merchant_id"

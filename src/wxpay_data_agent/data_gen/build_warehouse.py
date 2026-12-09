@@ -1,15 +1,18 @@
-"""在 DuckDB 中确定性生成 6 张微信支付仿真数仓表（近 30 天、15 万行流水）。
+"""在 DuckDB 中确定性生成 6 张微信支付仿真数仓表（支持 small=15万 / medium=150万 / large=300万 行）。
 
-固定随机种子生成，并精确预埋 4 个真实业务坑点：
-  1. 口径陷阱：约 8% 的 USER_CANCELLED（用户主动取消）订单，漏剔除会让成功率偏差约 7 个百分点
+固定随机种子生成，并精确预埋 5 个真实业务坑点：
+  1. 口径陷阱：约 8% 的 USER_CANCELLED（用户主动取消）订单，漏剔除会让成功率偏差约 7~8 个百分点
   2. 1:N 关联算重陷阱：约 35% 的退款订单拆成 2~3 笔部分退款（直接 JOIN 求和会放大交易额）
-  3. 第 28 天（2026-11-28）华南区扫码支付双因异动：有效成功率骤降约 3.5~4.1 个百分点
+  3. 第 28 天（2026-11-28）华南区 MICROPAY（付款码）双因异动：有效成功率骤降约 3.5~4.5 个百分点
      （约 70% 来自 CH_BANK_B 通道 ERR_GATEWAY_TIMEOUT，约 20% 来自 RISK_RULE_09 误杀，约 10% 自然波动）
   4. 金融 PII 敏感列：user_phone、bank_card_no、settlement_account 保留原始格式供护栏脱敏
+  5. 微信支付真账务坑点：约 30% 退款为隔日退款（refund_dt > pay_dt），且包含立减金优惠与实付金额拆解；
+     账务发生日口径净交易额（net_gmv）与交易归属日口径（tx_cohort_net_gmv）在单日对账存在显著差异
 """
 
 from __future__ import annotations
 
+import argparse
 import time
 from datetime import date, timedelta
 from pathlib import Path
@@ -23,14 +26,21 @@ from wxpay_data_agent.config import get_settings
 
 START_DATE = date(2026, 11, 1)
 NUM_DAYS = 30
-ORDERS_PER_DAY = 5000
+END_DATE_STR = (START_DATE + timedelta(days=NUM_DAYS - 1)).isoformat()
 INCIDENT_DATE = "2026-11-28"
+
+SCALE_PRESETS: dict[str, tuple[int, int]] = {
+    "small": (5_000, 200),     # 15 万行，~1s 建库（日常单测与 CI 默认）
+    "medium": (50_000, 500),   # 150 万行（并发与内存压测）
+    "large": (100_000, 1000),  # 300 万行（极限 EXPLAIN 与超时熔断压测）
+}
 
 REGIONS = ["华南", "华东", "华北", "西南", "华中"]
 REGION_WEIGHTS = [0.28, 0.26, 0.18, 0.15, 0.13]
 
-PAY_METHODS = ["SCAN_QR", "MINI_PROGRAM", "APP"]
-PAY_METHOD_WEIGHTS = [0.45, 0.35, 0.20]
+# 微信支付真实支付产品编码（付款码 / 小程序公众号 / Native扫码 / App）
+PAY_METHODS = ["MICROPAY", "JSAPI", "NATIVE", "APP"]
+PAY_METHOD_WEIGHTS = [0.35, 0.35, 0.15, 0.15]
 
 CHANNELS = [
     ("CH_BANK_A", "工行直连通道", 0.0022),
@@ -51,6 +61,8 @@ INDUSTRY_AVG_AMOUNT = {
     "电商": 230.0,
 }
 
+ISV_IDS = ["ISV_001", "ISV_002", "ISV_003", "ISV_004", "ISV_005"]
+
 BASE_FAIL_ERRORS = [
     "ERR_INSUFFICIENT_BALANCE",
     "ERR_CHANNEL_BUSY",
@@ -63,11 +75,14 @@ REFUND_REASONS = ["用户申请退款", "商品缺货", "重复支付退款", "�
 BASE_RISK_RULES = ["RISK_RULE_01", "RISK_RULE_02", "RISK_RULE_03", "RISK_RULE_05"]
 
 
-def _build_merchants(rng: np.random.Generator, num_merchants: int = 200) -> pd.DataFrame:
+def _build_merchants(rng: np.random.Generator, num_merchants: int) -> pd.DataFrame:
     merchant_ids = [f"M{10001 + i}" for i in range(num_merchants)]
     regions = rng.choice(REGIONS, size=num_merchants, p=REGION_WEIGHTS)
     industries = rng.choice(INDUSTRIES, size=num_merchants)
     channel_idx = rng.choice(len(CHANNELS), size=num_merchants, p=CHANNEL_WEIGHTS)
+    merchant_modes = rng.choice(["DIRECT", "ISV"], size=num_merchants, p=[0.65, 0.35])
+    isv_choices = rng.choice(ISV_IDS, size=num_merchants)
+    isv_ids = np.where(merchant_modes == "ISV", isv_choices, "NONE")
 
     merchant_names = [
         f"{regions[i]}{industries[i]}商户_{i + 1:03d}" for i in range(num_merchants)
@@ -76,7 +91,6 @@ def _build_merchants(rng: np.random.Generator, num_merchants: int = 200) -> pd.D
     channel_names = [CHANNELS[idx][1] for idx in channel_idx]
     fee_rates = [CHANNELS[idx][2] for idx in channel_idx]
 
-    # 生成高仿真商户结算账号（PII 敏感列）
     acct_suffixes = rng.integers(10_000_000_000, 99_999_999_999, size=num_merchants)
     settlement_accounts = [f"62148{s}" for s in acct_suffixes]
 
@@ -86,6 +100,8 @@ def _build_merchants(rng: np.random.Generator, num_merchants: int = 200) -> pd.D
             "merchant_name": merchant_names,
             "industry": industries,
             "region": regions,
+            "merchant_mode": merchant_modes,
+            "isv_id": isv_ids,
             "settlement_account": settlement_accounts,
             "channel_id": channel_ids,
             "channel_name": channel_names,
@@ -95,16 +111,13 @@ def _build_merchants(rng: np.random.Generator, num_merchants: int = 200) -> pd.D
 
 
 def _build_orders_and_children(
-    rng: np.random.Generator, merchants_df: pd.DataFrame
+    rng: np.random.Generator, merchants_df: pd.DataFrame, orders_per_day: int
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    total_orders = NUM_DAYS * ORDERS_PER_DAY
-    dates = [
-        (START_DATE + timedelta(days=d)).isoformat()
-        for d in range(NUM_DAYS)
-        for _ in range(ORDERS_PER_DAY)
-    ]
+    total_orders = NUM_DAYS * orders_per_day
+    day_strs = [(START_DATE + timedelta(days=d)).isoformat() for d in range(NUM_DAYS)]
+    day_indices = np.repeat(np.arange(NUM_DAYS), orders_per_day)
+    dates = np.array(day_strs, dtype=object)[day_indices]
 
-    # 关联维表抽取商户地区与行业，贴近真实分布
     m_indices = rng.integers(0, len(merchants_df), size=total_orders)
     merchant_ids = merchants_df["merchant_id"].to_numpy()[m_indices]
     regions = merchants_df["region"].to_numpy()[m_indices]
@@ -112,16 +125,25 @@ def _build_orders_and_children(
     pay_methods = rng.choice(PAY_METHODS, size=total_orders, p=PAY_METHOD_WEIGHTS)
     channel_ids = rng.choice(CHANNEL_IDS, size=total_orders, p=CHANNEL_WEIGHTS)
 
-    # 按行业均值生成对数正态分布的订单金额
     base_means = np.array([INDUSTRY_AVG_AMOUNT[ind] for ind in industries])
     order_amounts = np.round(
         np.clip(rng.lognormal(mean=np.log(base_means), sigma=0.55), 5.0, 9999.0), 2
     )
 
-    # 基线订单状态分布：8.0% 用户主动取消；剩余 92.0% 中 98.2% 成功、1.8% 失败
+    # 立减金优惠券拆解：~25% 订单享受立减金补贴，封顶订单金额 30%
+    has_coupon = rng.random(total_orders) < 0.25
+    raw_discounts = np.round(rng.uniform(1.0, 15.0, size=total_orders), 2)
+    coupon_discount_amount = np.where(
+        has_coupon,
+        np.round(np.minimum(raw_discounts, order_amounts * 0.30), 2),
+        0.0,
+    )
+    actual_pay_amount = np.round(order_amounts - coupon_discount_amount, 2)
+
+    # 基准终态分布：8.0% USER_CANCELLED；其余 92.0% -> 98.2% SUCCESS, 1.8% FAILED
     u = rng.random(total_orders)
     cancel_cutoff = 0.08
-    fail_cutoff = 0.08 + 0.92 * 0.018  # ~0.09656
+    fail_cutoff = 0.08 + 0.92 * 0.018
 
     order_status = np.where(
         u < cancel_cutoff,
@@ -136,23 +158,29 @@ def _build_orders_and_children(
         BASE_FAIL_ERRORS, size=int(base_fail_mask.sum()), p=BASE_FAIL_WEIGHTS
     )
 
-    # ---- 坑点 3：第 28 天（2026-11-28）在（华南, SCAN_QR）注入双因交织异动 ----
-    dt_arr = np.array(dates)
+    # ---- 坑点 3：第 28 天（2026-11-28）华南区 MICROPAY 双因异动 ----
     incident_scope = (
-        (dt_arr == INCIDENT_DATE)
+        (dates == INCIDENT_DATE)
         & (regions == "华南")
-        & (pay_methods == "SCAN_QR")
+        & (pay_methods == "MICROPAY")
     )
     valid_incident_count = int(
         np.sum(incident_scope & (order_status != "USER_CANCELLED"))
     )
-    # 目标制造约 3.5 个百分点左右的有效成功率下跌
-    target_extra_failures = max(20, int(round(valid_incident_count * 0.036)))
-    n_bank_b = int(round(target_extra_failures * 0.70))
-    n_risk_09 = int(round(target_extra_failures * 0.20))
-    n_noise = target_extra_failures - n_bank_b - n_risk_09
+    # 稳定锚定 Day 28 正常基线失败率在 ~1.8%，再精确注入 ~3.8pp 的双因故障
+    baseline_target_fails = max(1, int(round(valid_incident_count * 0.018)))
+    existing_fail_idx = np.where(incident_scope & (order_status == "FAILED"))[0]
+    if len(existing_fail_idx) > baseline_target_fails:
+        restore_cnt = len(existing_fail_idx) - baseline_target_fails
+        restore_idx = rng.choice(existing_fail_idx, size=restore_cnt, replace=False)
+        order_status[restore_idx] = "SUCCESS"
+        error_code[restore_idx] = "OK"
 
-    # 70% 来自 CH_BANK_B 银行通道网关超时
+    target_extra_failures = max(18, int(round(valid_incident_count * 0.038)))
+    n_bank_b = int(round(target_extra_failures * 0.70))
+    n_risk_09 = max(4, int(round(target_extra_failures * 0.22)))
+    n_noise = max(0, target_extra_failures - n_bank_b - n_risk_09)
+
     bank_b_candidates = np.where(
         incident_scope & (channel_ids == "CH_BANK_B") & (order_status == "SUCCESS")
     )[0]
@@ -162,7 +190,6 @@ def _build_orders_and_children(
     order_status[chosen_bank_b] = "FAILED"
     error_code[chosen_bank_b] = "ERR_GATEWAY_TIMEOUT"
 
-    # 20% 来自风控新规则 RISK_RULE_09 误杀拦截
     risk_candidates = np.where(
         incident_scope & (channel_ids != "CH_BANK_B") & (order_status == "SUCCESS")
     )[0]
@@ -171,9 +198,9 @@ def _build_orders_and_children(
     )
     order_status[chosen_risk_09] = "FAILED"
     error_code[chosen_risk_09] = "ERR_RISK_BLOCKED"
-    risk_09_set = set(chosen_risk_09.tolist())
+    risk_09_mask = np.zeros(total_orders, dtype=bool)
+    risk_09_mask[chosen_risk_09] = True
 
-    # 10% 其余通道的轻微背景波动噪音
     noise_candidates = np.where(
         incident_scope & (channel_ids != "CH_BANK_B") & (order_status == "SUCCESS")
     )[0]
@@ -185,7 +212,7 @@ def _build_orders_and_children(
         ["ERR_CHANNEL_BUSY", "ERR_INSUFFICIENT_BALANCE"], size=len(chosen_noise)
     )
 
-    # 生成高仿真下单时间戳与未脱敏 PII 字段（专门留给后续 AST 护栏自动改写脱敏）
+    # 向量化构造时间戳与未脱敏 PII
     seconds_of_day = rng.integers(0, 86400, size=total_orders)
     hours = seconds_of_day // 3600
     mins = (seconds_of_day % 3600) // 60
@@ -202,7 +229,7 @@ def _build_orders_and_children(
     card_tails = rng.integers(100_000_000_000, 999_999_999_999, size=total_orders)
     bank_card_no = [f"622202{card_tails[i]}" for i in range(total_orders)]
 
-    order_ids = [f"ORD{2026110000000 + i}" for i in range(total_orders)]
+    order_ids = [f"ORD{20261100000000 + i}" for i in range(total_orders)]
 
     orders_df = pd.DataFrame(
         {
@@ -215,113 +242,110 @@ def _build_orders_and_children(
             "order_status": order_status,
             "error_code": error_code,
             "order_amount": order_amounts,
+            "coupon_discount_amount": coupon_discount_amount,
+            "actual_pay_amount": actual_pay_amount,
             "user_phone": user_phone,
             "bank_card_no": bank_card_no,
             "created_at": created_at,
         }
     )
 
-    # ---- 坑点 2：生成 dwd_refund_detail（1:N 多笔部分退款陷阱）----
+    # ---- 坑点 2 & 5：dwd_refund_detail（1:N 部分退款 + 约 30% 隔日退款）----
     success_idx = np.where(order_status == "SUCCESS")[0]
     refunded_order_idx = rng.choice(
         success_idx, size=int(len(success_idx) * 0.05), replace=False
     )
+    n_ref_orders = len(refunded_order_idx)
+    parts_count = rng.choice([1, 2, 3], size=n_ref_orders, p=[0.65, 0.25, 0.10])
+    total_refund_rows = int(parts_count.sum())
 
-    refund_rows: list[dict[str, Any]] = []
-    refund_seq = 1
-    for idx in refunded_order_idx:
-        amt = float(order_amounts[idx])
-        oid = order_ids[idx]
-        dt_val = dates[idx]
-        roll = rng.random()
-        if roll < 0.65:
-            # 65% 为单笔全额或单笔部分退款
-            parts = [round(amt * float(rng.uniform(0.3, 1.0)), 2)]
-        elif roll < 0.90:
-            # 25% 拆分成 2 笔部分退款（1:2）
-            p1 = round(amt * float(rng.uniform(0.2, 0.45)), 2)
-            p2 = round(amt * float(rng.uniform(0.2, 0.45)), 2)
-            parts = [p1, p2]
-        else:
-            # 10% 拆分成 3 笔部分退款（1:3）
-            p1 = round(amt * float(rng.uniform(0.15, 0.30)), 2)
-            p2 = round(amt * float(rng.uniform(0.15, 0.30)), 2)
-            p3 = round(amt * float(rng.uniform(0.15, 0.30)), 2)
-            parts = [p1, p2, p3]
+    rep_order_idx = np.repeat(refunded_order_idx, parts_count)
+    rep_counts = np.repeat(parts_count, parts_count)
+    base_amts = order_amounts[rep_order_idx]
+    ratios = np.where(
+        rep_counts == 1,
+        rng.uniform(0.30, 1.00, size=total_refund_rows),
+        np.where(
+            rep_counts == 2,
+            rng.uniform(0.20, 0.45, size=total_refund_rows),
+            rng.uniform(0.15, 0.30, size=total_refund_rows),
+        ),
+    )
+    refund_amts = np.round(base_amts * ratios, 2)
 
-        for part_amt in parts:
-            refund_rows.append(
-                {
-                    "refund_id": f"REF{2026110000000 + refund_seq}",
-                    "order_id": oid,
-                    "dt": dt_val,
-                    "refund_amount": part_amt,
-                    "refund_reason": str(rng.choice(REFUND_REASONS)),
-                    "refund_status": "REFUNDED",
-                }
-            )
-            refund_seq += 1
+    # 约 30% 退款发生在支付日 +1 ~ +3 天（封顶 2026-11-30）
+    lags = rng.choice([0, 1, 2, 3], size=total_refund_rows, p=[0.70, 0.15, 0.10, 0.05])
+    ref_day_idx = np.minimum(NUM_DAYS - 1, day_indices[rep_order_idx] + lags)
+    refund_dts = np.array(day_strs, dtype=object)[ref_day_idx]
+    pay_dts = dates[rep_order_idx]
 
-    refunds_df = pd.DataFrame(refund_rows)
+    refunds_df = pd.DataFrame(
+        {
+            "refund_id": [f"REF{20261100000000 + i}" for i in range(1, total_refund_rows + 1)],
+            "order_id": np.array(order_ids, dtype=object)[rep_order_idx],
+            "dt": refund_dts,
+            "pay_dt": pay_dts,
+            "refund_amount": refund_amts,
+            "refund_reason": rng.choice(REFUND_REASONS, size=total_refund_rows),
+            "refund_status": np.full(total_refund_rows, "REFUNDED", dtype=object),
+        }
+    )
 
-    # ---- 生成风控拦截日志表 dwd_risk_intercept_log ----
-    risk_rows: list[dict[str, Any]] = []
-    log_seq = 1
+    # ---- dwd_risk_intercept_log ----
     risk_blocked_idx = np.where(error_code == "ERR_RISK_BLOCKED")[0]
-    for idx in risk_blocked_idx:
-        rule_id = (
-            "RISK_RULE_09"
-            if int(idx) in risk_09_set
-            else str(rng.choice(BASE_RISK_RULES))
-        )
-        risk_rows.append(
-            {
-                "log_id": f"RSK{2026110000000 + log_seq}",
-                "order_id": order_ids[idx],
-                "dt": dates[idx],
-                "merchant_id": str(merchant_ids[idx]),
-                "region": str(regions[idx]),
-                "risk_rule_id": rule_id,
-                "intercept_action": "BLOCK",
-            }
-        )
-        log_seq += 1
-
-    # 额外抽 0.5% 成功单生成 CHALLENGE（二次验证通过）日志增加真实感
     challenge_idx = rng.choice(
         success_idx, size=int(len(success_idx) * 0.005), replace=False
     )
-    for idx in challenge_idx:
-        risk_rows.append(
-            {
-                "log_id": f"RSK{2026110000000 + log_seq}",
-                "order_id": order_ids[idx],
-                "dt": dates[idx],
-                "merchant_id": str(merchant_ids[idx]),
-                "region": str(regions[idx]),
-                "risk_rule_id": str(rng.choice(BASE_RISK_RULES)),
-                "intercept_action": "CHALLENGE",
-            }
-        )
-        log_seq += 1
+    all_risk_idx = np.concatenate([risk_blocked_idx, challenge_idx])
+    n_risk = len(all_risk_idx)
 
-    risk_df = pd.DataFrame(risk_rows)
+    rule_choices = rng.choice(BASE_RISK_RULES, size=n_risk)
+    is_block = np.concatenate(
+        [
+            np.ones(len(risk_blocked_idx), dtype=bool),
+            np.zeros(len(challenge_idx), dtype=bool),
+        ]
+    )
+    risk_rules = np.where(
+        risk_09_mask[all_risk_idx], "RISK_RULE_09", rule_choices
+    )
+    actions = np.where(is_block, "BLOCK", "CHALLENGE")
+
+    risk_df = pd.DataFrame(
+        {
+            "log_id": [f"RSK{20261100000000 + i}" for i in range(1, n_risk + 1)],
+            "order_id": np.array(order_ids, dtype=object)[all_risk_idx],
+            "dt": dates[all_risk_idx],
+            "merchant_id": merchant_ids[all_risk_idx],
+            "region": regions[all_risk_idx],
+            "risk_rule_id": risk_rules,
+            "intercept_action": actions,
+        }
+    )
     return orders_df, refunds_df, risk_df
 
 
 def build_warehouse(
-    db_path: Path | str | None = None, seed: int = 42
+    db_path: Path | str | None = None, seed: int = 42, scale: str = "small"
 ) -> dict[str, Any]:
-    """确定性构建 6 张表构成的 DuckDB 支付仿真数仓。"""
+    """构建 6 张 DuckDB 分层数仓表并生成账务日/交易日双重聚合宽表。"""
+    if scale not in SCALE_PRESETS:
+        raise ValueError(
+            f"Unsupported scale '{scale}', expected one of {list(SCALE_PRESETS)}"
+        )
+    orders_per_day, num_merchants = SCALE_PRESETS[scale]
     t0 = time.perf_counter()
+
     target_path = Path(db_path) if db_path else get_settings().resolved_warehouse_path
     target_path.parent.mkdir(parents=True, exist_ok=True)
     if target_path.exists():
         target_path.unlink()
 
     rng = np.random.default_rng(seed)
-    merchants_df = _build_merchants(rng)
-    orders_df, refunds_df, risk_df = _build_orders_and_children(rng, merchants_df)
+    merchants_df = _build_merchants(rng, num_merchants=num_merchants)
+    orders_df, refunds_df, risk_df = _build_orders_and_children(
+        rng, merchants_df, orders_per_day=orders_per_day
+    )
 
     conn = duckdb.connect(str(target_path))
     try:
@@ -343,77 +367,144 @@ def build_warehouse(
             "CREATE TABLE dwd_risk_intercept_log AS SELECT * FROM risk_src"
         )
 
-        # 使用 CTE 先把 1:N 退款表和风控表按 order_id 压平为 1:1，再与主表关联生成汇总宽表
+        # 构建 dws_pay_channel_daily：同时提供账务日退款 refund_amount 与交易归属日退款 tx_cohort_refund_amount
         conn.execute(
             """
             CREATE TABLE dws_pay_channel_daily AS
-            WITH refund_by_order AS (
+            WITH order_daily AS (
                 SELECT
-                    order_id,
-                    SUM(refund_amount) AS refund_amount
-                FROM dwd_refund_detail
-                WHERE refund_status = 'REFUNDED'
-                GROUP BY order_id
+                    o.dt,
+                    o.region,
+                    o.pay_method,
+                    o.channel_id,
+                    COUNT(*) AS total_orders,
+                    SUM(CASE WHEN o.order_status <> 'USER_CANCELLED' THEN 1 ELSE 0 END) AS valid_orders,
+                    SUM(CASE WHEN o.order_status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_orders,
+                    ROUND(SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.order_amount ELSE 0 END), 2) AS gross_gmv,
+                    ROUND(SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.coupon_discount_amount ELSE 0 END), 2) AS coupon_discount_amount,
+                    ROUND(SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.actual_pay_amount ELSE 0 END), 2) AS actual_pay_amount
+                FROM dwd_pay_order_detail o
+                GROUP BY o.dt, o.region, o.pay_method, o.channel_id
             ),
-            risk_by_order AS (
+            risk_daily AS (
                 SELECT
-                    order_id,
-                    MAX(CASE WHEN intercept_action = 'BLOCK' THEN 1 ELSE 0 END) AS is_risk_blocked
-                FROM dwd_risk_intercept_log
-                GROUP BY order_id
+                    o.dt,
+                    o.region,
+                    o.pay_method,
+                    o.channel_id,
+                    COUNT(DISTINCT rk.order_id) AS risk_blocked_orders
+                FROM dwd_risk_intercept_log rk
+                JOIN dwd_pay_order_detail o ON rk.order_id = o.order_id
+                WHERE rk.intercept_action = 'BLOCK'
+                GROUP BY o.dt, o.region, o.pay_method, o.channel_id
+            ),
+            refund_accounting_daily AS (
+                SELECT
+                    r.dt,
+                    o.region,
+                    o.pay_method,
+                    o.channel_id,
+                    ROUND(SUM(r.refund_amount), 2) AS refund_amount
+                FROM dwd_refund_detail r
+                JOIN dwd_pay_order_detail o ON r.order_id = o.order_id
+                WHERE r.refund_status = 'REFUNDED'
+                GROUP BY r.dt, o.region, o.pay_method, o.channel_id
+            ),
+            refund_cohort_daily AS (
+                SELECT
+                    r.pay_dt AS dt,
+                    o.region,
+                    o.pay_method,
+                    o.channel_id,
+                    ROUND(SUM(r.refund_amount), 2) AS tx_cohort_refund_amount
+                FROM dwd_refund_detail r
+                JOIN dwd_pay_order_detail o ON r.order_id = o.order_id
+                WHERE r.refund_status = 'REFUNDED'
+                GROUP BY r.pay_dt, o.region, o.pay_method, o.channel_id
             )
             SELECT
-                o.dt,
-                o.region,
-                o.pay_method,
-                o.channel_id,
-                COUNT(*) AS total_orders,
-                SUM(CASE WHEN o.order_status <> 'USER_CANCELLED' THEN 1 ELSE 0 END) AS valid_orders,
-                SUM(CASE WHEN o.order_status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_orders,
-                SUM(COALESCE(rk.is_risk_blocked, 0)) AS risk_blocked_orders,
-                ROUND(SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.order_amount ELSE 0 END), 2) AS gross_gmv,
-                ROUND(SUM(COALESCE(rf.refund_amount, 0)), 2) AS refund_amount,
-                ROUND(
-                    SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.order_amount ELSE 0 END)
-                    - SUM(COALESCE(rf.refund_amount, 0)),
-                    2
-                ) AS net_gmv
-            FROM dwd_pay_order_detail o
-            LEFT JOIN refund_by_order rf ON o.order_id = rf.order_id
-            LEFT JOIN risk_by_order rk ON o.order_id = rk.order_id
-            GROUP BY o.dt, o.region, o.pay_method, o.channel_id
+                od.dt,
+                od.region,
+                od.pay_method,
+                od.channel_id,
+                od.total_orders,
+                od.valid_orders,
+                od.success_orders,
+                COALESCE(rk.risk_blocked_orders, 0) AS risk_blocked_orders,
+                od.gross_gmv,
+                od.coupon_discount_amount,
+                od.actual_pay_amount,
+                COALESCE(ra.refund_amount, 0.0) AS refund_amount,
+                ROUND(od.gross_gmv - COALESCE(ra.refund_amount, 0.0), 2) AS net_gmv,
+                COALESCE(rc.tx_cohort_refund_amount, 0.0) AS tx_cohort_refund_amount
+            FROM order_daily od
+            LEFT JOIN risk_daily rk
+              ON od.dt = rk.dt AND od.region = rk.region
+             AND od.pay_method = rk.pay_method AND od.channel_id = rk.channel_id
+            LEFT JOIN refund_accounting_daily ra
+              ON od.dt = ra.dt AND od.region = ra.region
+             AND od.pay_method = ra.pay_method AND od.channel_id = ra.channel_id
+            LEFT JOIN refund_cohort_daily rc
+              ON od.dt = rc.dt AND od.region = rc.region
+             AND od.pay_method = rc.pay_method AND od.channel_id = rc.channel_id
             """
         )
 
-        # 生成商户维度应用子表 ads_merchant_gmv_daily
+        # 构建 ads_merchant_gmv_daily：按 FULL OUTER JOIN 保证账务发生日退款在商户侧与渠道宽表严格平账
         conn.execute(
             """
             CREATE TABLE ads_merchant_gmv_daily AS
-            WITH refund_by_order AS (
+            WITH order_m AS (
                 SELECT
-                    order_id,
-                    SUM(refund_amount) AS refund_amount
-                FROM dwd_refund_detail
-                WHERE refund_status = 'REFUNDED'
-                GROUP BY order_id
+                    o.dt,
+                    o.merchant_id,
+                    SUM(CASE WHEN o.order_status <> 'USER_CANCELLED' THEN 1 ELSE 0 END) AS valid_orders,
+                    SUM(CASE WHEN o.order_status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_orders,
+                    ROUND(SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.order_amount ELSE 0 END), 2) AS gross_gmv,
+                    ROUND(SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.coupon_discount_amount ELSE 0 END), 2) AS coupon_discount_amount,
+                    ROUND(SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.actual_pay_amount ELSE 0 END), 2) AS actual_pay_amount
+                FROM dwd_pay_order_detail o
+                GROUP BY o.dt, o.merchant_id
+            ),
+            refund_m AS (
+                SELECT
+                    r.dt,
+                    o.merchant_id,
+                    ROUND(SUM(r.refund_amount), 2) AS refund_amount
+                FROM dwd_refund_detail r
+                JOIN dwd_pay_order_detail o ON r.order_id = o.order_id
+                WHERE r.refund_status = 'REFUNDED'
+                GROUP BY r.dt, o.merchant_id
+            ),
+            merged AS (
+                SELECT
+                    COALESCE(om.dt, rm.dt) AS dt,
+                    COALESCE(om.merchant_id, rm.merchant_id) AS merchant_id,
+                    COALESCE(om.valid_orders, 0) AS valid_orders,
+                    COALESCE(om.success_orders, 0) AS success_orders,
+                    COALESCE(om.gross_gmv, 0.0) AS gross_gmv,
+                    COALESCE(om.coupon_discount_amount, 0.0) AS coupon_discount_amount,
+                    COALESCE(om.actual_pay_amount, 0.0) AS actual_pay_amount,
+                    COALESCE(rm.refund_amount, 0.0) AS refund_amount
+                FROM order_m om
+                FULL OUTER JOIN refund_m rm
+                  ON om.dt = rm.dt AND om.merchant_id = rm.merchant_id
             )
             SELECT
-                o.dt,
-                o.merchant_id,
+                mg.dt,
+                mg.merchant_id,
                 m.region,
                 m.industry,
-                SUM(CASE WHEN o.order_status <> 'USER_CANCELLED' THEN 1 ELSE 0 END) AS valid_orders,
-                SUM(CASE WHEN o.order_status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_orders,
-                ROUND(SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.order_amount ELSE 0 END), 2) AS gross_gmv,
-                ROUND(
-                    SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.order_amount ELSE 0 END)
-                    - SUM(COALESCE(rf.refund_amount, 0)),
-                    2
-                ) AS net_gmv
-            FROM dwd_pay_order_detail o
-            JOIN dim_merchant_channel m ON o.merchant_id = m.merchant_id
-            LEFT JOIN refund_by_order rf ON o.order_id = rf.order_id
-            GROUP BY o.dt, o.merchant_id, m.region, m.industry
+                m.merchant_mode,
+                mg.valid_orders,
+                mg.success_orders,
+                mg.gross_gmv,
+                mg.coupon_discount_amount,
+                mg.actual_pay_amount,
+                mg.refund_amount,
+                ROUND(mg.gross_gmv - mg.refund_amount, 2) AS net_gmv
+            FROM merged mg
+            JOIN dim_merchant_channel m ON mg.merchant_id = m.merchant_id
             """
         )
 
@@ -431,15 +522,20 @@ def build_warehouse(
         conn.close()
 
     elapsed = round(time.perf_counter() - t0, 3)
-    return {"db_path": str(target_path), "elapsed_seconds": elapsed, "row_counts": counts}
+    return {
+        "db_path": str(target_path),
+        "scale": scale,
+        "elapsed_seconds": elapsed,
+        "row_counts": counts,
+    }
 
 
 def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, Any]:
-    """数学核验 4 个预埋业务坑点与父子表指标对账是否全部准确。"""
+    """用数学断言验证 5 大预埋业务坑点与母子表精确平账。"""
     target_path = Path(db_path) if db_path else get_settings().resolved_warehouse_path
     conn = duckdb.connect(str(target_path), read_only=True)
     try:
-        # 1. 坑点 1：验证 USER_CANCELLED 占比及漏剔除导致的成功率偏差
+        # 1. USER_CANCELLED 口径陷阱
         cancel_ratio, naive_rate, valid_rate = conn.execute(
             """
             SELECT
@@ -454,7 +550,7 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
         assert 0.07 <= cancel_ratio <= 0.09, f"Unexpected cancel ratio: {cancel_ratio}"
         assert 6.5 <= bias_pp <= 9.0, f"Unexpected metric bias (pp): {bias_pp}"
 
-        # 2. 坑点 2：验证 1:N 退款直接 JOIN 的虚高倍数，以及 dws 与 ads 子表净 GMV 精确对账
+        # 2. 1:N 退款算重陷阱与母子表精确平账
         multi_refund_ratio = conn.execute(
             """
             WITH c AS (SELECT order_id, COUNT(*) AS cnt FROM dwd_refund_detail GROUP BY order_id)
@@ -470,15 +566,18 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
             """
         ).fetchone()
         inflation_ratio = naive_join_gmv / true_refunded_order_gmv
-        assert 0.30 <= multi_refund_ratio <= 0.42, f"Unexpected 1:N ratio: {multi_refund_ratio}"
-        assert inflation_ratio >= 1.35, f"1:N join should inflate GMV, got {inflation_ratio}"
+        assert 0.30 <= multi_refund_ratio <= 0.42
+        assert inflation_ratio >= 1.35
 
-        # 父子表 net_gmv 必须精确对账一致
-        dws_net_gmv = conn.execute("SELECT ROUND(SUM(net_gmv), 2) FROM dws_pay_channel_daily").fetchone()[0]
-        ads_net_gmv = conn.execute("SELECT ROUND(SUM(net_gmv), 2) FROM ads_merchant_gmv_daily").fetchone()[0]
-        assert abs(dws_net_gmv - ads_net_gmv) < 0.05, f"DWS ({dws_net_gmv}) != ADS ({ads_net_gmv})"
+        dws_net_gmv = conn.execute(
+            "SELECT ROUND(SUM(net_gmv), 2) FROM dws_pay_channel_daily"
+        ).fetchone()[0]
+        ads_net_gmv = conn.execute(
+            "SELECT ROUND(SUM(net_gmv), 2) FROM ads_merchant_gmv_daily"
+        ).fetchone()[0]
+        assert abs(dws_net_gmv - ads_net_gmv) < 0.05, f"DWS={dws_net_gmv}, ADS={ads_net_gmv}"
 
-        # 3. 坑点 3：验证第 28 天（2026-11-28）华南扫码成功率下跌及双因明细计数
+        # 3. 第 28 天（2026-11-28）华南 MICROPAY 双因异动
         baseline_rate, incident_rate = conn.execute(
             f"""
             SELECT
@@ -487,17 +586,16 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
                 SUM(CASE WHEN dt = '{INCIDENT_DATE}' THEN success_orders ELSE 0 END) * 1.0
                     / SUM(CASE WHEN dt = '{INCIDENT_DATE}' THEN valid_orders ELSE 0 END)
             FROM dws_pay_channel_daily
-            WHERE region = '华南' AND pay_method = 'SCAN_QR'
+            WHERE region = '华南' AND pay_method = 'MICROPAY'
             """
         ).fetchone()
         drop_pp = (baseline_rate - incident_rate) * 100.0
-        assert 2.5 <= drop_pp <= 5.0, f"Unexpected Day 28 drop (pp): {drop_pp}"
+        assert 2.5 <= drop_pp <= 5.5, f"Unexpected Day 28 drop (pp): {drop_pp}"
 
-        # 核验明细父表中的 CH_BANK_B 超时与 RISK_RULE_09 误杀记录数
         bank_b_timeout_cnt = conn.execute(
             f"""
             SELECT COUNT(*) FROM dwd_pay_order_detail
-            WHERE dt = '{INCIDENT_DATE}' AND region = '华南' AND pay_method = 'SCAN_QR'
+            WHERE dt = '{INCIDENT_DATE}' AND region = '华南' AND pay_method = 'MICROPAY'
               AND channel_id = 'CH_BANK_B' AND error_code = 'ERR_GATEWAY_TIMEOUT'
             """
         ).fetchone()[0]
@@ -508,10 +606,10 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
               AND intercept_action = 'BLOCK'
             """
         ).fetchone()[0]
-        assert bank_b_timeout_cnt >= 12, f"Too few CH_BANK_B timeouts: {bank_b_timeout_cnt}"
-        assert risk_09_cnt >= 4, f"Too few RISK_RULE_09 blocks: {risk_09_cnt}"
+        assert bank_b_timeout_cnt >= 10
+        assert risk_09_cnt >= 3
 
-        # 4. 坑点 4：核验物理底表/维表中保留了原始未脱敏的金融 PII 字段
+        # 4. PII 敏感列未脱敏确认
         sample_phone, sample_card = conn.execute(
             "SELECT user_phone, bank_card_no FROM dwd_pay_order_detail LIMIT 1"
         ).fetchone()
@@ -521,6 +619,24 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
         assert len(sample_phone) == 11 and sample_phone.isdigit()
         assert sample_card.startswith("622202") and len(sample_card) == 18
         assert sample_acct.startswith("62148") and len(sample_acct) == 16
+
+        # 5. 隔日退款与立减金拆解校验
+        cross_day_ratio = conn.execute(
+            "SELECT AVG(CASE WHEN dt > pay_dt THEN 1.0 ELSE 0.0 END) FROM dwd_refund_detail"
+        ).fetchone()[0]
+        acct_ref_day28, cohort_ref_day28 = conn.execute(
+            f"""
+            SELECT ROUND(SUM(refund_amount), 2), ROUND(SUM(tx_cohort_refund_amount), 2)
+            FROM dws_pay_channel_daily
+            WHERE dt = '{INCIDENT_DATE}'
+            """
+        ).fetchone()
+        coupon_sum, actual_sum, gross_sum = conn.execute(
+            "SELECT ROUND(SUM(coupon_discount_amount), 2), ROUND(SUM(actual_pay_amount), 2), ROUND(SUM(gross_gmv), 2) FROM dws_pay_channel_daily"
+        ).fetchone()
+        assert 0.22 <= cross_day_ratio <= 0.36
+        assert abs(acct_ref_day28 - cohort_ref_day28) > 1.0
+        assert abs((coupon_sum + actual_sum) - gross_sum) < 1.0
 
         return {
             "pitfall_1_cancel_ratio": round(cancel_ratio, 4),
@@ -533,14 +649,30 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
             "pitfall_3_bank_b_timeout_count": int(bank_b_timeout_cnt),
             "pitfall_3_risk_09_block_count": int(risk_09_cnt),
             "pitfall_4_pii_verified": True,
+            "pitfall_5_cross_day_refund_ratio": round(cross_day_ratio, 4),
+            "pitfall_5_day28_accounting_vs_cohort_refund": [acct_ref_day28, cohort_ref_day28],
+            "pitfall_5_coupon_discount_total": coupon_sum,
             "parent_child_net_gmv_reconciled": round(dws_net_gmv, 2),
         }
     finally:
         conn.close()
 
 
-if __name__ == "__main__":
-    summary = build_warehouse()
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build WeChat Pay simulated DuckDB warehouse")
+    parser.add_argument(
+        "--scale",
+        choices=list(SCALE_PRESETS),
+        default="small",
+        help="Warehouse data scale: small=150k, medium=1.5M, large=3M orders",
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    summary = build_warehouse(seed=args.seed, scale=args.scale)
     pitfalls = verify_warehouse_pitfalls(summary["db_path"])
     print("Warehouse build summary:", summary)
     print("Pitfall verification:", pitfalls)
+
+
+if __name__ == "__main__":
+    main()

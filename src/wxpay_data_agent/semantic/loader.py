@@ -1,19 +1,22 @@
-"""Versioned Semantic Layer (MDL) loader with atomic pointer switching & 5-min rollback."""
+"""Versioned Semantic Layer (MDL) loader with RLock concurrency & atomic 5-min rollback."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import tempfile
+import threading
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from wxpay_data_agent.config import get_settings
 from wxpay_data_agent.schemas.common import UserRole
 from wxpay_data_agent.schemas.semantic import (
+    ColumnLineageEdge,
     JoinRelationship,
     LineageEdge,
     MetricDef,
@@ -56,7 +59,7 @@ def _version_sort_key(ver: str) -> tuple[int, ...]:
 
 
 class SemanticManager:
-    """Manages versioned MDL YAML releases, lineage lookups, and atomic version rollback."""
+    """Thread-safe manager for versioned MDL YAML releases, lineage DAGs & rollback."""
 
     def __init__(self, semantic_dir: Path | str | None = None) -> None:
         self.semantic_dir = (
@@ -64,18 +67,20 @@ class SemanticManager:
         )
         self.releases_dir = self.semantic_dir / "releases"
         self.active_pointer_path = self.semantic_dir / "ACTIVE_VERSION"
+        self._lock = threading.RLock()
         self._cached_version: str | None = None
         self._cached_catalog: SemanticCatalog | None = None
 
     def get_active_version(self) -> str:
-        if not self.active_pointer_path.exists():
-            raise FileNotFoundError(
-                f"ACTIVE_VERSION pointer not found: {self.active_pointer_path}"
-            )
-        ver = self.active_pointer_path.read_text(encoding="utf-8").strip()
-        if not ver:
-            raise ValueError("ACTIVE_VERSION pointer file is empty")
-        return ver
+        with self._lock:
+            if not self.active_pointer_path.exists():
+                raise FileNotFoundError(
+                    f"ACTIVE_VERSION pointer not found: {self.active_pointer_path}"
+                )
+            ver = self.active_pointer_path.read_text(encoding="utf-8").strip()
+            if not ver:
+                raise ValueError("ACTIVE_VERSION pointer file is empty")
+            return ver
 
     def list_versions(self) -> list[str]:
         if not self.releases_dir.exists():
@@ -106,6 +111,9 @@ class SemanticManager:
             lineage_edges=[
                 LineageEdge(**e) for e in rels_raw.get("lineage_edges", [])
             ],
+            column_lineage=[
+                ColumnLineageEdge(**ce) for ce in rels_raw.get("column_lineage", [])
+            ],
             policies=[RolePolicy(**p) for p in policies_raw.get("policies", [])],
             entity_synonyms=models_raw.get("entity_synonyms", {}),
         )
@@ -115,16 +123,17 @@ class SemanticManager:
         return catalog, golden_cases
 
     def get_catalog(self, reload: bool = False) -> SemanticCatalog:
-        active_ver = self.get_active_version()
-        if (
-            reload
-            or self._cached_catalog is None
-            or self._cached_version != active_ver
-        ):
-            catalog, _ = self.load_version(active_ver)
-            self._cached_catalog = catalog
-            self._cached_version = active_ver
-        return self._cached_catalog
+        with self._lock:
+            active_ver = self.get_active_version()
+            if (
+                reload
+                or self._cached_catalog is None
+                or self._cached_version != active_ver
+            ):
+                catalog, _ = self.load_version(active_ver)
+                self._cached_catalog = catalog
+                self._cached_version = active_ver
+            return self._cached_catalog
 
     def get_golden_sqls(self, version: str | None = None) -> list[GoldenSqlCase]:
         ver = version or self.get_active_version()
@@ -139,41 +148,46 @@ class SemanticManager:
         target_version: str,
         validator_fn: Callable[[str], bool] | None = None,
     ) -> str:
-        """Atomically switch ACTIVE_VERSION after optional CI validation gate."""
-        rel_dir = self.releases_dir / target_version
-        if not rel_dir.is_dir():
-            raise FileNotFoundError(f"Target version does not exist: {target_version}")
-        if validator_fn is not None and not validator_fn(target_version):
-            raise ValueError(
-                f"Validation gate rejected target semantic version: {target_version}"
-            )
-        # Ensure YAML parses cleanly before pointer swap
-        self.load_version(target_version)
-        self._atomic_write_pointer(target_version)
-        self.reload()
-        return target_version
+        """Atomically switch ACTIVE_VERSION under RLock after optional CI gate."""
+        with self._lock:
+            rel_dir = self.releases_dir / target_version
+            if not rel_dir.is_dir():
+                raise FileNotFoundError(
+                    f"Target version does not exist: {target_version}"
+                )
+            if validator_fn is not None and not validator_fn(target_version):
+                raise ValueError(
+                    f"Validation gate rejected target semantic version: {target_version}"
+                )
+            self.load_version(target_version)
+            self._atomic_write_pointer(target_version)
+            self.reload()
+            return target_version
 
     def rollback(
         self,
         target_version: str | None = None,
         validator_fn: Callable[[str], bool] | None = None,
     ) -> tuple[str, str]:
-        """Roll back ACTIVE_VERSION to an explicit or immediate previous release."""
-        current = self.get_active_version()
-        versions = self.list_versions()
-        if target_version is None:
-            candidates = [v for v in versions if v != current]
-            if not candidates:
-                raise ValueError(
-                    f"No previous release available to rollback from {current}"
-                )
-            prior = [
-                v for v in candidates if _version_sort_key(v) < _version_sort_key(current)
-            ]
-            target_version = prior[-1] if prior else candidates[-1]
+        """Atomically roll back ACTIVE_VERSION to an explicit or immediate prior version."""
+        with self._lock:
+            current = self.get_active_version()
+            versions = self.list_versions()
+            if target_version is None:
+                candidates = [v for v in versions if v != current]
+                if not candidates:
+                    raise ValueError(
+                        f"No previous release available to rollback from {current}"
+                    )
+                prior = [
+                    v
+                    for v in candidates
+                    if _version_sort_key(v) < _version_sort_key(current)
+                ]
+                target_version = prior[-1] if prior else candidates[-1]
 
-        self.switch_version(target_version, validator_fn=validator_fn)
-        return current, target_version
+            self.switch_version(target_version, validator_fn=validator_fn)
+            return current, target_version
 
     def _atomic_write_pointer(self, version: str) -> None:
         self.semantic_dir.mkdir(parents=True, exist_ok=True)
@@ -191,16 +205,18 @@ class SemanticManager:
                 os.unlink(tmp_name)
             raise
 
-    # ---- Convenience query helpers over active SemanticCatalog ----
+    # ---- 查询辅助方法 ----
     def get_table(self, table_name: str) -> TableModel | None:
+        t_low = table_name.lower()
         for t in self.get_catalog().tables:
-            if t.name == table_name:
+            if t.name.lower() == t_low:
                 return t
         return None
 
     def get_metric(self, metric_name: str) -> MetricDef | None:
+        m_low = metric_name.lower()
         for m in self.get_catalog().metrics:
-            if m.name == metric_name:
+            if m.name.lower() == m_low:
                 return m
         return None
 
@@ -231,12 +247,55 @@ class SemanticManager:
             if r.left_table == table_name or r.right_table == table_name
         ]
 
+    def trace_column_lineage(
+        self, table_name: str, column_name: str
+    ) -> list[ColumnLineageEdge]:
+        """BFS upstream column-level lineage from a downstream metric/column."""
+        edges = self.get_catalog().column_lineage
+        visited: set[tuple[str, str]] = {(table_name, column_name)}
+        queue: deque[tuple[str, str]] = deque([(table_name, column_name)])
+        result: list[ColumnLineageEdge] = []
+
+        while queue:
+            cur_tbl, cur_col = queue.popleft()
+            for edge in edges:
+                if edge.target_table == cur_tbl and edge.target_column == cur_col:
+                    result.append(edge)
+                    src_node = (edge.source_table, edge.source_column)
+                    if src_node not in visited:
+                        visited.add(src_node)
+                        queue.append(src_node)
+        return result
+
+    def find_join_path(
+        self, src_table: str, dst_table: str
+    ) -> list[JoinRelationship]:
+        """Find shortest standard JOIN path between two tables via BFS."""
+        if src_table == dst_table:
+            return []
+        rels = self.get_catalog().relationships
+        adj: dict[str, list[tuple[str, JoinRelationship]]] = {}
+        for r in rels:
+            adj.setdefault(r.left_table, []).append((r.right_table, r))
+            adj.setdefault(r.right_table, []).append((r.left_table, r))
+
+        visited: set[str] = {src_table}
+        queue: deque[tuple[str, list[JoinRelationship]]] = deque([(src_table, [])])
+        while queue:
+            cur, path = queue.popleft()
+            for nxt, rel in adj.get(cur, []):
+                if nxt == dst_table:
+                    return [*path, rel]
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append((nxt, [*path, rel]))
+        return []
+
     def normalize_query(self, query: str) -> tuple[str, dict[str, str]]:
-        """Normalize spoken entity aliases in a user query using entity_synonyms."""
+        """Normalize spoken entity aliases in user query using entity_synonyms."""
         synonyms = self.get_catalog().entity_synonyms
         normalized = query
         applied: dict[str, str] = {}
-        # Replace longest phrases first to avoid partial substring overlap
         for src in sorted(synonyms.keys(), key=len, reverse=True):
             dst = synonyms[src]
             if src in normalized:
