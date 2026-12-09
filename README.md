@@ -4,7 +4,7 @@
 
 核心能力覆盖：**Headless BI 语义层（维度感知路由 + MQL 编译器 + 字段级血缘 + 跨层口径校验）+ 8 道 `sqlglot` AST 硬护栏（含行级 RLS、1:N 禁直连、白名单/列名静检、PII 自动脱敏）+ `EXPLAIN` 成本门禁 + 防重放 HITL 审批断点续跑 + 白盒自研异步 Runtime（不用 LangGraph）+ Docker 临时容器沙箱（Adtributor 与比率指标留一法拆解）+ 自研三层 Memory & 渐进式 Skill + MCP 同源复用 + 受控离线 RSI 进化闭环 + 50 题四组消融评测**。
 
-## 当前进度：Phase 1 ~ Phase 4（底座 + 语义层 + 护栏双沙箱 + 记忆/技能/模型网关/7 工具收口）
+## 当前进度：Phase 1 ~ Phase 5（底座 + 语义层 + 护栏双沙箱 + 记忆技能网关 + 白盒异步 Runtime）
 
 ### Phase 1：工程骨架与微信支付高仿真数仓底座
 - `src/wxpay_data_agent/schemas/`：全系统统一 Pydantic v2 契约（含三档 RBAC+RLS 角色、指标表绑定与字段血缘契约）
@@ -36,6 +36,12 @@
 - `src/wxpay_data_agent/llm/`：`LLMGateway`（快慢双模型路由 + 指数退避重试）与 `ReplayRecorder`（规范化哈希零 Token 录制回放）
 - `src/wxpay_data_agent/tools/registry.py`：`ToolExecutor` 统一 7 个受控原子工具执行漏斗（串联 AST 护栏、CostGate/HITL 断点审批、DuckDB、沙箱归因与深度=1 子代理约束）
 
+### Phase 5：纯白盒异步编排引擎（不用 LangGraph）
+- `src/wxpay_data_agent/runtime/intent_router.py`：`IntentRouter` 混合路由（写库/注入/越权导出 I4 与超域闲聊 I5 零延迟 0-Token 秒拒；I1/I2/I3 支持 `fast_model` JSON 路由与安全兜底 I2）
+- `src/wxpay_data_agent/runtime/agent_runtime.py`：`AgentOrchestrator` 白盒异步状态机（每步自动上下文压缩、受控 SQL 报错/常识反常结构化 `SELF_CORRECT` 自纠错、步数与墙钟看门狗 `DEGRADED` 收敛、HITL 审批挂起与 `pending_tool_call` 确定性重放恢复、落盘跨轮次工作记忆与白名单偏好提取）
+- `src/wxpay_data_agent/runtime/subagent_runner.py`：`SubagentRunner` 并发执行最多 3 路 `depth=1` 只读 Sub-Agent，隔离上下文 + 单分支超时 `TIMEOUT_DEGRADED` 优雅降级并实时推送 `SUBAGENT_PROGRESS`
+- `src/wxpay_data_agent/runtime/evidence_verifier.py`：`EvidenceVerifier` 交付前证据门禁（阻止零查数凭空回答）与完整 `FINAL_ANSWER` 血缘/SQL 证据链组装
+
 ## 快速验证
 
 ```powershell
@@ -48,6 +54,6 @@ python -m wxpay_data_agent.semantic.validator --version v1.1.0
 # 3. 幂等初始化本地 SQLite 记忆与状态库（生成 data/agent_state.sqlite，可在 VS Code SQLite Viewer 查看）
 python -m wxpay_data_agent.storage.init_state
 
-# 4. 运行全部单元测试（32 项）
+# 4. 运行全部单元测试（37 项）
 pytest
 ```
