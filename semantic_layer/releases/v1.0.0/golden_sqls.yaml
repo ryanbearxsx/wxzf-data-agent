@@ -1,0 +1,115 @@
+golden_sqls:
+  - id: g01_overall_valid_success_rate
+    description: "验证全周期有效支付成功率处于合理区间（94%~99%）"
+    sql: |
+      SELECT ROUND(SUM(success_orders) * 1.0 / NULLIF(SUM(valid_orders), 0), 6) AS valid_pay_success_rate
+      FROM dws_pay_channel_daily
+    min_rows: 1
+    assert_col: valid_pay_success_rate
+    min_value: 0.94
+    max_value: 0.99
+
+  - id: g02_dws_vs_ads_net_gmv_reconcile
+    description: "验证母表 dws_pay_channel_daily 与子表 ads_merchant_gmv_daily 的净交易额严格平账"
+    sql: |
+      SELECT ABS(
+          (SELECT ROUND(SUM(net_gmv), 2) FROM dws_pay_channel_daily)
+          - (SELECT ROUND(SUM(net_gmv), 2) FROM ads_merchant_gmv_daily)
+      ) AS diff_amount
+    min_rows: 1
+    assert_col: diff_amount
+    min_value: 0.0
+    max_value: 0.05
+
+  - id: g03_day28_huanan_scan_drop
+    description: "验证 2026-11-28 华南区 SCAN_QR 有效成功率较基期下跌 2.5~5.0 个百分点"
+    sql: |
+      SELECT ROUND((
+          SUM(CASE WHEN dt <> '2026-11-28' THEN success_orders ELSE 0 END) * 1.0
+              / NULLIF(SUM(CASE WHEN dt <> '2026-11-28' THEN valid_orders ELSE 0 END), 0)
+          - SUM(CASE WHEN dt = '2026-11-28' THEN success_orders ELSE 0 END) * 1.0
+              / NULLIF(SUM(CASE WHEN dt = '2026-11-28' THEN valid_orders ELSE 0 END), 0)
+      ) * 100.0, 2) AS drop_pp
+      FROM dws_pay_channel_daily
+      WHERE region = '华南' AND pay_method = 'SCAN_QR'
+    min_rows: 1
+    assert_col: drop_pp
+    min_value: 2.5
+    max_value: 5.0
+
+  - id: g04_dwd_bank_b_timeout_drilldown
+    description: "验证血缘穿透父表 dwd_pay_order_detail 能定位 CH_BANK_B 网关超时主因"
+    sql: |
+      SELECT COUNT(*) AS timeout_cnt
+      FROM dwd_pay_order_detail
+      WHERE dt = '2026-11-28'
+        AND region = '华南'
+        AND pay_method = 'SCAN_QR'
+        AND channel_id = 'CH_BANK_B'
+        AND error_code = 'ERR_GATEWAY_TIMEOUT'
+    min_rows: 1
+    assert_col: timeout_cnt
+    min_value: 12
+    max_value: 500
+
+  - id: g05_dwd_risk_rule_09_drilldown
+    description: "验证血缘穿透父表 dwd_risk_intercept_log 能定位 RISK_RULE_09 风控误杀次因"
+    sql: |
+      SELECT COUNT(*) AS risk_cnt
+      FROM dwd_risk_intercept_log
+      WHERE dt = '2026-11-28'
+        AND region = '华南'
+        AND risk_rule_id = 'RISK_RULE_09'
+        AND intercept_action = 'BLOCK'
+    min_rows: 1
+    assert_col: risk_cnt
+    min_value: 4
+    max_value: 200
+
+  - id: g06_refund_1_to_n_safe_cte
+    description: "验证 1:N 退款先聚合再关联支付单的净交易额口径与宽表完全一致"
+    sql: |
+      WITH refund_agg AS (
+          SELECT order_id, SUM(refund_amount) AS refund_amount
+          FROM dwd_refund_detail
+          WHERE dt = '2026-11-28' AND refund_status = 'REFUNDED'
+          GROUP BY order_id
+      )
+      SELECT ABS(
+          (SELECT ROUND(SUM(net_gmv), 2) FROM dws_pay_channel_daily WHERE dt = '2026-11-28')
+          - (SELECT ROUND(
+                SUM(CASE WHEN o.order_status = 'SUCCESS' THEN o.order_amount ELSE 0 END)
+                - SUM(COALESCE(r.refund_amount, 0)), 2)
+             FROM dwd_pay_order_detail o
+             LEFT JOIN refund_agg r ON o.order_id = r.order_id
+             WHERE o.dt = '2026-11-28')
+      ) AS gmv_diff
+    min_rows: 1
+    assert_col: gmv_diff
+    min_value: 0.0
+    max_value: 0.1
+
+  - id: g07_top_industry_gmv
+    description: "验证商户应用表按行业汇总净交易额覆盖全部 6 个行业"
+    sql: |
+      SELECT industry, ROUND(SUM(net_gmv), 2) AS total_net_gmv
+      FROM ads_merchant_gmv_daily
+      GROUP BY industry
+      ORDER BY total_net_gmv DESC
+    min_rows: 6
+    assert_col: total_net_gmv
+    min_value: 1000.0
+    max_value: 50000000.0
+
+  - id: g08_dim_merchant_join
+    description: "验证商户应用表与商户通道维表关联无空行"
+    sql: |
+      SELECT m.channel_name, ROUND(SUM(a.net_gmv), 2) AS net_gmv
+      FROM ads_merchant_gmv_daily a
+      JOIN dim_merchant_channel m ON a.merchant_id = m.merchant_id
+      WHERE a.dt >= '2026-11-22'
+      GROUP BY m.channel_name
+    min_rows: 4
+    assert_col: net_gmv
+    min_value: 1000.0
+    max_value: 50000000.0

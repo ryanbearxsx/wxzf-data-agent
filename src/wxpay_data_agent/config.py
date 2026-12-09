@@ -63,6 +63,9 @@ class Settings(BaseModel):
     trace_log_dir: Path = Field(
         default_factory=lambda: Path(_env_str("TRACE_LOG_DIR", "data/traces"))
     )
+    semantic_layer_dir: Path = Field(
+        default_factory=lambda: Path(_env_str("SEMANTIC_LAYER_DIR", "semantic_layer"))
+    )
 
     # 沙箱与安全护栏阈值配置
     sandbox_mode: str = Field(
@@ -127,6 +130,10 @@ class Settings(BaseModel):
     @property
     def resolved_trace_dir(self) -> Path:
         return self.resolve_path(self.trace_log_dir)
+
+    @property
+    def resolved_semantic_dir(self) -> Path:
+        return self.resolve_path(self.semantic_layer_dir)
 
 
 def get_settings() -> Settings:

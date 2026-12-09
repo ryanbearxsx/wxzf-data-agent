@@ -1,0 +1,47 @@
+relationships:
+  - left_table: dwd_pay_order_detail
+    right_table: dwd_refund_detail
+    join_keys: [order_id]
+    cardinality: "1:N"
+    warning: "一笔支付单可能对应 2~3 笔部分退款。禁止直接 JOIN 后对 order_amount 求和，必须先按 order_id 预聚合 dwd_refund_detail 再 LEFT JOIN。"
+
+  - left_table: dwd_pay_order_detail
+    right_table: dwd_risk_intercept_log
+    join_keys: [order_id]
+    cardinality: "1:N"
+    warning: "需按 order_id 过滤 intercept_action='BLOCK' 或先按 order_id 聚合。"
+
+  - left_table: dwd_pay_order_detail
+    right_table: dim_merchant_channel
+    join_keys: [merchant_id]
+    cardinality: "N:1"
+
+  - left_table: ads_merchant_gmv_daily
+    right_table: dim_merchant_channel
+    join_keys: [merchant_id]
+    cardinality: "N:1"
+
+lineage_edges:
+  - parent_table: dwd_pay_order_detail
+    child_table: dws_pay_channel_daily
+    transform_summary: "按 dt/region/pay_method/channel_id 聚合总单量、有效单（剔除 USER_CANCELLED）、成功单与毛 GMV"
+
+  - parent_table: dwd_refund_detail
+    child_table: dws_pay_channel_daily
+    transform_summary: "先按 order_id 预聚合 refund_amount（防 1:N 算重），再 LEFT JOIN 扣减得 net_gmv"
+
+  - parent_table: dwd_risk_intercept_log
+    child_table: dws_pay_channel_daily
+    transform_summary: "按 order_id 聚合 BLOCK 标记，统计各通道风控拦截笔数 risk_blocked_orders"
+
+  - parent_table: dwd_pay_order_detail
+    child_table: ads_merchant_gmv_daily
+    transform_summary: "按 dt/merchant_id 聚合有效单量、成功单量与毛 GMV"
+
+  - parent_table: dwd_refund_detail
+    child_table: ads_merchant_gmv_daily
+    transform_summary: "先按 order_id 预聚合退款额再扣减计算商户级 net_gmv"
+
+  - parent_table: dim_merchant_channel
+    child_table: ads_merchant_gmv_daily
+    transform_summary: "补齐商户 region 与 industry 维度属性"

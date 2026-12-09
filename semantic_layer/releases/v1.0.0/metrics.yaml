@@ -1,0 +1,79 @@
+metrics:
+  - name: valid_pay_success_rate
+    display_name: 有效支付成功率
+    metric_type: ratio
+    formula_sql: "ROUND(SUM(success_orders) * 1.0 / NULLIF(SUM(valid_orders), 0), 6)"
+    preferred_table: dws_pay_channel_daily
+    description: 支付成功订单数占有效订单数（总订单剔除用户主动取消单 USER_CANCELLED）的比例。
+    aliases: [支付成功率, 成功率, 转化率, 有效成功率]
+    pitfalls:
+      - "严禁用 total_orders 或 COUNT(*) 直接作分母，否则未剔除约 8% 的 USER_CANCELLED 会导致成功率偏低约 7 个百分点。"
+      - "若需穿透 dwd_pay_order_detail 计算，分母必须是 SUM(CASE WHEN order_status <> 'USER_CANCELLED' THEN 1 ELSE 0 END)。"
+    source_tables: [dws_pay_channel_daily, ads_merchant_gmv_daily, dwd_pay_order_detail]
+
+  - name: net_gmv
+    display_name: 净交易额
+    metric_type: additive
+    formula_sql: "ROUND(SUM(net_gmv), 2)"
+    preferred_table: dws_pay_channel_daily
+    description: 支付成功毛交易额扣除成功退款金额后的净交易额（元）。
+    aliases: [净成交额, 扣退净额, 净GMV, 交易额]
+    pitfalls:
+      - "严禁将 dwd_pay_order_detail 与 dwd_refund_detail 直接 JOIN 后对 order_amount 求和，因为部分订单存在 1:N 多笔退款会导致 GMV 翻倍算重。"
+      - "优先直查已做好 1:N 去重预聚合的 dws_pay_channel_daily 或 ads_merchant_gmv_daily。"
+    source_tables: [dws_pay_channel_daily, ads_merchant_gmv_daily, dwd_pay_order_detail, dwd_refund_detail]
+
+  - name: gross_gmv
+    display_name: 毛交易额
+    metric_type: additive
+    formula_sql: "ROUND(SUM(gross_gmv), 2)"
+    preferred_table: dws_pay_channel_daily
+    description: 支付成功订单总金额（未扣除后续退款，单位：元）。
+    aliases: [毛成交额, 总流水, 毛GMV]
+    pitfalls:
+      - "仅统计 order_status = 'SUCCESS' 的订单金额，不得把 FAILED 或 USER_CANCELLED 计入。"
+    source_tables: [dws_pay_channel_daily, ads_merchant_gmv_daily, dwd_pay_order_detail]
+
+  - name: refund_amount
+    display_name: 退款金额
+    metric_type: additive
+    formula_sql: "ROUND(SUM(refund_amount), 2)"
+    preferred_table: dws_pay_channel_daily
+    description: 已成功退款的累计金额（单位：元）。
+    aliases: [退款总额, 退单金额]
+    pitfalls:
+      - "若在明细层按退款单汇总应统计 dwd_refund_detail 中 refund_status='REFUNDED'。"
+    source_tables: [dws_pay_channel_daily, dwd_refund_detail]
+
+  - name: refund_rate
+    display_name: 金额退款率
+    metric_type: ratio
+    formula_sql: "ROUND(SUM(refund_amount) * 1.0 / NULLIF(SUM(gross_gmv), 0), 6)"
+    preferred_table: dws_pay_channel_daily
+    description: 成功退款总金额占毛交易额的比例。
+    aliases: [退款占比, 退款率]
+    pitfalls:
+      - "比率指标做跨期或分维度归因时不可直接相减，需拆解分子退款与分母交易额贡献。"
+    source_tables: [dws_pay_channel_daily]
+
+  - name: valid_orders
+    display_name: 有效支付笔数
+    metric_type: additive
+    formula_sql: "SUM(valid_orders)"
+    preferred_table: dws_pay_channel_daily
+    description: 剔除用户主动取消单后的有效支付请求笔数。
+    aliases: [有效单量, 有效订单数]
+    pitfalls:
+      - "不要混用包含取消单的 total_orders。"
+    source_tables: [dws_pay_channel_daily, ads_merchant_gmv_daily, dwd_pay_order_detail]
+
+  - name: risk_blocked_orders
+    display_name: 风控拦截笔数
+    metric_type: additive
+    formula_sql: "SUM(risk_blocked_orders)"
+    preferred_table: dws_pay_channel_daily
+    description: 交易中被风控策略执行 BLOCK 拦截的订单笔数。
+    aliases: [风控拒绝笔数, 拦截单量]
+    pitfalls:
+      - "如需定位具体命中哪条规则（如 RISK_RULE_09），需由研发角色顺血缘穿透 dwd_risk_intercept_log。"
+    source_tables: [dws_pay_channel_daily, dwd_risk_intercept_log]
