@@ -1,0 +1,11 @@
+FROM python:3.11-slim
+
+# Harden runtime user with zero privileges and no writable root
+RUN useradd --create-home --uid 10001 sandboxuser \
+    && pip install --no-cache-dir pandas==2.2.1 numpy==1.26.4 pyarrow==15.0.1
+
+WORKDIR /app
+COPY src/wxpay_data_agent/sandbox/attribution_worker.py /app/attribution_worker.py
+
+USER sandboxuser
+ENTRYPOINT ["python", "-I", "/app/attribution_worker.py"]
