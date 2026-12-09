@@ -1,4 +1,4 @@
-"""Deterministic Agent Harness control plane (SQL Guard, Cost Gate, HITL Approval)."""
+"""Deterministic Agent Harness control plane (SQL Guard, Cost Gate, HITL, Sanitizer, Sanity)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,10 @@ __all__ = [
     "CostGateResult",
     "SqlGuard",
     "SqlGuardResult",
+    "check_result_sanity",
     "compute_sql_sha256",
+    "sanitize_preview_rows",
+    "sanitize_text",
 ]
 
 
@@ -36,4 +39,18 @@ def __getattr__(name: str) -> Any:
             "ApprovalManager": ApprovalManager,
             "compute_sql_sha256": compute_sql_sha256,
         }[name]
+    if name in ("sanitize_preview_rows", "sanitize_text"):
+        from wxpay_data_agent.harness.sanitizer import (
+            sanitize_preview_rows,
+            sanitize_text,
+        )
+
+        return {
+            "sanitize_preview_rows": sanitize_preview_rows,
+            "sanitize_text": sanitize_text,
+        }[name]
+    if name == "check_result_sanity":
+        from wxpay_data_agent.harness.sanity_checker import check_result_sanity
+
+        return check_result_sanity
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -66,6 +66,12 @@ class Settings(BaseModel):
     semantic_layer_dir: Path = Field(
         default_factory=lambda: Path(_env_str("SEMANTIC_LAYER_DIR", "semantic_layer"))
     )
+    skills_dir: Path = Field(
+        default_factory=lambda: Path(_env_str("SKILLS_DIR", "skills"))
+    )
+    replay_dir: Path = Field(
+        default_factory=lambda: Path(_env_str("REPLAY_DIR", "data/replays"))
+    )
 
     # 沙箱与安全护栏阈值配置
     sandbox_mode: str = Field(
@@ -134,6 +140,14 @@ class Settings(BaseModel):
     @property
     def resolved_semantic_dir(self) -> Path:
         return self.resolve_path(self.semantic_layer_dir)
+
+    @property
+    def resolved_skills_dir(self) -> Path:
+        return self.resolve_path(self.skills_dir)
+
+    @property
+    def resolved_replay_dir(self) -> Path:
+        return self.resolve_path(self.replay_dir)
 
 
 def get_settings() -> Settings:

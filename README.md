@@ -4,7 +4,7 @@
 
 核心能力覆盖：**Headless BI 语义层（维度感知路由 + MQL 编译器 + 字段级血缘 + 跨层口径校验）+ 8 道 `sqlglot` AST 硬护栏（含行级 RLS、1:N 禁直连、白名单/列名静检、PII 自动脱敏）+ `EXPLAIN` 成本门禁 + 防重放 HITL 审批断点续跑 + 白盒自研异步 Runtime（不用 LangGraph）+ Docker 临时容器沙箱（Adtributor 与比率指标留一法拆解）+ 自研三层 Memory & 渐进式 Skill + MCP 同源复用 + 受控离线 RSI 进化闭环 + 50 题四组消融评测**。
 
-## 当前进度：Phase 1 ~ Phase 3 生产级精修版（`v1.1.0`）
+## 当前进度：Phase 1 ~ Phase 4（底座 + 语义层 + 护栏双沙箱 + 记忆/技能/模型网关/7 工具收口）
 
 ### Phase 1：工程骨架与微信支付高仿真数仓底座
 - `src/wxpay_data_agent/schemas/`：全系统统一 Pydantic v2 契约（含三档 RBAC+RLS 角色、指标表绑定与字段血缘契约）
@@ -27,6 +27,13 @@
 - `src/wxpay_data_agent/harness/cost_gate.py`：`EXPLAIN (FORMAT JSON)` + `dwd_` 静态日期跨度双保险门禁
 - `src/wxpay_data_agent/harness/approval.py`：`sql_sha256` + `checkpoint_id` 强绑定与数据库乐观锁防重放审批
 - `src/wxpay_data_agent/sandbox/`：`DuckDBWarehouseExecutor`（并发信号量 + TTL 查询缓存 + Parquet 句柄 GC）；`ClickHouseStarRocksAdapter` 多引擎适配器骨架；`DockerSandboxRunner`（fail-closed）& `SubprocessSandboxRunner`；`attribution_worker.py`（Adtributor + 比率指标 Kitagawa 留一法拆解）
+
+### Phase 4：上下文工程 + 自研三层 Memory & Skill + 模型网关 + 7 工具收口
+- `skills/`（4 份微信支付 SOP）：`rca_success_rate.md`、`rca_refund_spike.md`、`metric_audit.md`、`merchant_isv_analysis.md`
+- `src/wxpay_data_agent/memory/`：`SkillLoader`（~100 Token 渐进式菜单 + 白名单防穿越加载）；`MemoryManager`（离线 Token 估算 + 两阶段上下文压缩 + 用户偏好 + BM25 排障经验记忆）
+- `src/wxpay_data_agent/harness/sanitizer.py` & `sanity_checker.py`：防间接 Prompt 注入清洗（`<untrusted_data>` 边界包裹）与业务常识异常校验（成功率 >1、净额 > 毛额）
+- `src/wxpay_data_agent/llm/`：`LLMGateway`（快慢双模型路由 + 指数退避重试）与 `ReplayRecorder`（规范化哈希零 Token 录制回放）
+- `src/wxpay_data_agent/tools/registry.py`：`ToolExecutor` 统一 7 个受控原子工具执行漏斗（串联 AST 护栏、CostGate/HITL 断点审批、DuckDB、沙箱归因与深度=1 子代理约束）
 
 ## 快速验证
 
