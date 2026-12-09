@@ -122,6 +122,9 @@ class MemoryRecord(BaseModel):
     content: str                                         # 写时压缩后的精炼经验或偏好正文（不存冗长流水账）
     tags: list[str] = Field(default_factory=list)        # 关键词标签列表（用于检索匹配）
     source_run_id: str | None = None                     # 产生该条记忆的来源会话 ID
+    verified: bool = False                               # 是否经过默认预置 / 人工确认 / RSI 验证
+    hit_count: int = 0                                   # 被成功召回命中的累计次数（用于淘汰评估）
+    last_used_at: datetime | None = None                 # 最近一次被召回使用的时间
     created_at: datetime = Field(default_factory=utc_now)  # 创建时间
     updated_at: datetime = Field(default_factory=utc_now)  # 更新时间
 

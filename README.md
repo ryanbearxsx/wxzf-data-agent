@@ -30,7 +30,8 @@
 
 ### Phase 4：上下文工程 + 自研三层 Memory & Skill + 模型网关 + 7 工具收口
 - `skills/`（4 份微信支付 SOP）：`rca_success_rate.md`、`rca_refund_spike.md`、`metric_audit.md`、`merchant_isv_analysis.md`
-- `src/wxpay_data_agent/memory/`：`SkillLoader`（~100 Token 渐进式菜单 + 白名单防穿越加载）；`MemoryManager`（离线 Token 估算 + 两阶段上下文压缩 + 用户偏好 + BM25 排障经验记忆）
+- `src/wxpay_data_agent/memory/`：`SkillLoader`（~100 Token 渐进式菜单 + 白名单防穿越加载）；`MemoryManager`（离线 Token 估算 + 两阶段上下文压缩 + 跨轮次工作记忆 `save_session_turn`/`get_session_context` 滚动最近 3 轮 + 白名单用户偏好 `ALLOWED_USER_PREFERENCE_KEYS` 与旁路偏好提取防提权 + BM25 排障经验记忆：Jaccard 去重、`hit_count` 命中追踪、`verified` 防删与 TTL/容量淘汰 `prune_stale_episodes`）
+- `src/wxpay_data_agent/storage/init_state.py`：一键幂等初始化本地 `data/agent_state.sqlite` 并打印各表行数与三层记忆分布
 - `src/wxpay_data_agent/harness/sanitizer.py` & `sanity_checker.py`：防间接 Prompt 注入清洗（`<untrusted_data>` 边界包裹）与业务常识异常校验（成功率 >1、净额 > 毛额）
 - `src/wxpay_data_agent/llm/`：`LLMGateway`（快慢双模型路由 + 指数退避重试）与 `ReplayRecorder`（规范化哈希零 Token 录制回放）
 - `src/wxpay_data_agent/tools/registry.py`：`ToolExecutor` 统一 7 个受控原子工具执行漏斗（串联 AST 护栏、CostGate/HITL 断点审批、DuckDB、沙箱归因与深度=1 子代理约束）
@@ -44,6 +45,9 @@ python -m wxpay_data_agent.data_gen.build_warehouse --scale small
 # 2. 运行语义层 5 道离线 CI 质检门禁
 python -m wxpay_data_agent.semantic.validator --version v1.1.0
 
-# 3. 运行全部单元测试（25 项）
+# 3. 幂等初始化本地 SQLite 记忆与状态库（生成 data/agent_state.sqlite，可在 VS Code SQLite Viewer 查看）
+python -m wxpay_data_agent.storage.init_state
+
+# 4. 运行全部单元测试（32 项）
 pytest
 ```

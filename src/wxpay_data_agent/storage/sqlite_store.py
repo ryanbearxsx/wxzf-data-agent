@@ -134,6 +134,9 @@ class SqliteStateStore:
                     content TEXT NOT NULL,
                     tags_json TEXT NOT NULL,
                     source_run_id TEXT,
+                    verified INTEGER NOT NULL DEFAULT 0,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    last_used_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -185,6 +188,23 @@ class SqliteStateStore:
                 );
                 """
             )
+            # 兼容迁移已有旧库：确保 memory_records 治理列完整
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(memory_records)").fetchall()
+            }
+            if "verified" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE memory_records ADD COLUMN verified INTEGER NOT NULL DEFAULT 0"
+                )
+            if "hit_count" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE memory_records ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0"
+                )
+            if "last_used_at" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE memory_records ADD COLUMN last_used_at TEXT"
+                )
 
     # ---- 会话运行实例（AgentRun）----
     def upsert_run(self, run: AgentRun) -> None:
@@ -449,12 +469,15 @@ class SqliteStateStore:
                 """
                 INSERT INTO memory_records (
                     memory_id, scope, owner_key, title, content, tags_json,
-                    source_run_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_run_id, verified, hit_count, last_used_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(memory_id) DO UPDATE SET
                     title=excluded.title,
                     content=excluded.content,
                     tags_json=excluded.tags_json,
+                    verified=MAX(memory_records.verified, excluded.verified),
+                    hit_count=MAX(memory_records.hit_count, excluded.hit_count),
+                    last_used_at=COALESCE(excluded.last_used_at, memory_records.last_used_at),
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -465,6 +488,9 @@ class SqliteStateStore:
                     record.content,
                     json.dumps(record.tags, ensure_ascii=False),
                     record.source_run_id,
+                    1 if record.verified else 0,
+                    record.hit_count,
+                    _iso(record.last_used_at),
                     _iso(record.created_at),
                     _iso(record.updated_at),
                 ),
@@ -501,11 +527,42 @@ class SqliteStateStore:
                 content=r["content"],
                 tags=json.loads(r["tags_json"]),
                 source_run_id=r["source_run_id"],
+                verified=bool(r["verified"]),
+                hit_count=int(r["hit_count"]),
+                last_used_at=_parse_dt(r["last_used_at"]),
                 created_at=_parse_dt(r["created_at"]),
                 updated_at=_parse_dt(r["updated_at"]),
             )
             for r in rows
         ]
+
+    def increment_memory_hits(
+        self, memory_ids: list[str], now: datetime | None = None
+    ) -> None:
+        if not memory_ids:
+            return
+        now_iso = _iso(now or datetime.now(timezone.utc))
+        placeholders = ",".join("?" for _ in memory_ids)
+        with self._connect() as conn:
+            conn.execute(
+                f"""
+                UPDATE memory_records
+                SET hit_count = hit_count + 1, last_used_at = ?
+                WHERE memory_id IN ({placeholders})
+                """,
+                (now_iso, *memory_ids),
+            )
+
+    def delete_memories(self, memory_ids: list[str]) -> int:
+        if not memory_ids:
+            return 0
+        placeholders = ",".join("?" for _ in memory_ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"DELETE FROM memory_records WHERE memory_id IN ({placeholders})",
+                tuple(memory_ids),
+            )
+            return int(cur.rowcount)
 
     # ---- 全链路追踪（TraceSpan）----
     def append_trace(self, span: TraceSpan) -> None:
