@@ -106,6 +106,18 @@ class Settings(BaseModel):
     max_context_tokens: int = Field(
         default_factory=lambda: _env_int("MAX_CONTEXT_TOKENS", 6000)
     )
+    max_tokens_per_run: int = Field(
+        default_factory=lambda: _env_int("MAX_TOKENS_PER_RUN", 24000)
+    )
+    max_concurrent_runs: int = Field(
+        default_factory=lambda: _env_int("MAX_CONCURRENT_RUNS", 8)
+    )
+    api_auth_required: bool = Field(
+        default_factory=lambda: _env_str("API_AUTH_REQUIRED", "false").lower() == "true"
+    )
+    api_shared_secret: str = Field(
+        default_factory=lambda: _env_str("API_SHARED_SECRET", "wxpay-dev-secret")
+    )
     timeout_fast_seconds: float = Field(
         default_factory=lambda: _env_float("TIMEOUT_FAST_SECONDS", 8.0)
     )

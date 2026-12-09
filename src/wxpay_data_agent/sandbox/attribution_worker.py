@@ -259,7 +259,7 @@ def main() -> None:
         raw = sys.stdin.read()
         payload = json.loads(raw)
         result = compute_attribution(payload)
-        print(json.dumps(result, ensure_ascii=False))
+        print(json.dumps(result, ensure_ascii=True))
     except Exception as exc:
         print(
             json.dumps(
@@ -271,7 +271,7 @@ def main() -> None:
                     "mix_shift_delta": None,
                     "error_message": str(exc),
                 },
-                ensure_ascii=False,
+                ensure_ascii=True,
             )
         )
         sys.exit(1)

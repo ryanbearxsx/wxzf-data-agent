@@ -466,3 +466,95 @@ def test_orchestrator_watchdog_degraded_convergence(tmp_path):
     final_evt = outcome.events[-1]
     assert final_evt.event == SseEventType.FINAL_ANSWER
     assert final_evt.payload["degraded"] is True
+
+
+def test_runtime_four_production_hardenings(tmp_path):
+    # 1. Cross-turn short follow-up must NOT be false-rejected as I5 when session has history
+    def _handler(call_idx, kwargs):
+        non_sys = json.dumps(
+            [m for m in kwargs.get("messages", []) if m.get("role") != "system"],
+            ensure_ascii=False,
+        )
+        if "那华东区呢" in non_sys and "run_controlled_sql" not in non_sys:
+            return _make_completion(
+                tool_calls=[
+                    (
+                        "tc_follow",
+                        "run_controlled_sql",
+                        {
+                            "sql": (
+                                "SELECT region, SUM(success_orders) AS succ, SUM(valid_orders) AS valid_cnt "
+                                "FROM dws_pay_channel_daily "
+                                "WHERE dt = '2026-11-28' AND region = '华东' GROUP BY region"
+                            ),
+                            "purpose": "追问华东",
+                        },
+                    )
+                ],
+                prompt_tokens=15,
+                completion_tokens=10,
+            )
+        return _make_completion(
+            content="华东区 2026-11-28 支付成功率稳定正常。",
+            prompt_tokens=15,
+            completion_tokens=10,
+        )
+
+    client = ScriptedOpenAIClient(_handler)
+    settings, executor, gateway = _setup_runtime_env(tmp_path, client)
+    orch = AgentOrchestrator(
+        settings=settings,
+        executor=executor,
+        llm_gateway=gateway,
+        enable_llm_routing=False,
+    )
+    # Seed prior working memory in sess_followup
+    executor.memory_manager.save_session_turn(
+        session_id="sess_followup",
+        run_id="run_prev_1",
+        user_query="查一下昨天华南区支付成功率",
+        final_summary="华南区 94.32%",
+    )
+
+    followup_out = asyncio.run(
+        orch.run(
+            query="那华东区呢？",
+            user_id="u_follow",
+            user_role=UserRole.ANALYST,
+            session_id="sess_followup",
+        )
+    )
+    assert followup_out.status == RunStatus.COMPLETED
+    assert followup_out.intent != IntentType.I5_OUT_OF_SCOPE
+    assert len(followup_out.active_handles) == 1
+
+    # 2. max_tokens_per_run watchdog trips cleanly with DEGRADED
+    def _heavy_tok_handler(call_idx, _kwargs):
+        return _make_completion(
+            tool_calls=[
+                ("tc_heavy_tok", "search_catalog", {"query": "支付成功率", "top_k": 3})
+            ],
+            prompt_tokens=600,
+            completion_tokens=600,
+        )
+
+    client_tok = ScriptedOpenAIClient(_heavy_tok_handler)
+    settings_tok, exec_tok, gw_tok = _setup_runtime_env(
+        tmp_path / "tok", client_tok, max_tokens_per_run=500, max_steps_fast=4
+    )
+    orch_tok = AgentOrchestrator(
+        settings=settings_tok,
+        executor=exec_tok,
+        llm_gateway=gw_tok,
+        enable_llm_routing=False,
+    )
+    tok_out = asyncio.run(
+        orch_tok.run(
+            query="查一下支付成功率趋势",
+            user_id="u_tok",
+            user_role=UserRole.ANALYST,
+        )
+    )
+    assert tok_out.status == RunStatus.DEGRADED
+    assert "Token 预算熔断" in tok_out.final_answer
+

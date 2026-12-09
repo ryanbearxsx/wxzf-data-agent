@@ -128,7 +128,9 @@ class IntentRouter:
         self.llm_gateway = llm_gateway
         self.use_llm = use_llm
 
-    def _rule_prefilter(self, query: str, role: UserRole) -> RouteDecision | None:
+    def _rule_prefilter(
+        self, query: str, role: UserRole, has_session_history: bool = False
+    ) -> RouteDecision | None:
         q = query.strip()
         q_low = q.lower()
 
@@ -158,7 +160,10 @@ class IntentRouter:
             )
 
         has_domain_signal = any(cue in q_low for cue in _PAYMENT_DOMAIN_CUES)
-        if not q or (not has_domain_signal and any(cue in q_low for cue in _OUT_OF_SCOPE_CUES)):
+        if not q or (
+            not has_domain_signal
+            and any(cue in q_low for cue in _OUT_OF_SCOPE_CUES)
+        ):
             return RouteDecision(
                 intent=IntentType.I5_OUT_OF_SCOPE,
                 confidence=0.96,
@@ -170,7 +175,7 @@ class IntentRouter:
                 ),
             )
 
-        if len(q) <= 12 and not has_domain_signal:
+        if not has_session_history and len(q) <= 12 and not has_domain_signal:
             return RouteDecision(
                 intent=IntentType.I5_OUT_OF_SCOPE,
                 confidence=0.9,
@@ -212,8 +217,11 @@ class IntentRouter:
         query: str,
         role: UserRole,
         run_id: str | None = None,
+        has_session_history: bool = False,
     ) -> RouteDecision:
-        pre = self._rule_prefilter(query, role)
+        pre = self._rule_prefilter(
+            query, role, has_session_history=has_session_history
+        )
         if pre is not None:
             return pre
 

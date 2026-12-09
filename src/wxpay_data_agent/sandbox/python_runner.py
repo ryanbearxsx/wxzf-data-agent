@@ -238,11 +238,12 @@ class SubprocessSandboxRunner(AttributionSandboxRunner):
         with tempfile.TemporaryDirectory(prefix="wxpay_sandbox_") as empty_cwd:
             try:
                 proc = subprocess.run(
-                    [sys.executable, "-I", str(self.worker_path)],
-                    input=json.dumps(payload, ensure_ascii=False),
+                    [sys.executable, "-I", "-X", "utf8", str(self.worker_path)],
+                    input=json.dumps(payload, ensure_ascii=True),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
+                    errors="replace",
                     cwd=empty_cwd,
                     env=self._minimal_env(),
                     timeout=timeout_seconds,
@@ -256,15 +257,17 @@ class SubprocessSandboxRunner(AttributionSandboxRunner):
                     error_message=f"Subprocess sandbox timed out after {timeout_seconds}s",
                 )
 
-        if proc.stdout.strip().startswith("{"):
-            return _parse_worker_output(proc.stdout, req.metric_type, "subprocess")
+        stdout_txt = (proc.stdout or "").strip()
+        stderr_txt = (proc.stderr or "").strip()
+        if stdout_txt.startswith("{"):
+            return _parse_worker_output(stdout_txt, req.metric_type, "subprocess")
 
         return RunAttributionSandboxOutput(
             status="ERROR",
             metric_type=req.metric_type,
             total_delta=0.0,
             sandbox_mode_used="subprocess",
-            error_message=f"Sandbox worker failed (rc={proc.returncode}): {proc.stderr.strip()}",
+            error_message=f"Sandbox worker failed (rc={proc.returncode}): {stderr_txt}",
         )
 
 

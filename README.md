@@ -4,7 +4,7 @@
 
 核心能力覆盖：**Headless BI 语义层（维度感知路由 + MQL 编译器 + 字段级血缘 + 跨层口径校验）+ 8 道 `sqlglot` AST 硬护栏（含行级 RLS、1:N 禁直连、白名单/列名静检、PII 自动脱敏）+ `EXPLAIN` 成本门禁 + 防重放 HITL 审批断点续跑 + 白盒自研异步 Runtime（不用 LangGraph）+ Docker 临时容器沙箱（Adtributor 与比率指标留一法拆解）+ 自研三层 Memory & 渐进式 Skill + MCP 同源复用 + 受控离线 RSI 进化闭环 + 50 题四组消融评测**。
 
-## 当前进度：Phase 1 ~ Phase 5（底座 + 语义层 + 护栏双沙箱 + 记忆技能网关 + 白盒异步 Runtime）
+## 完整工程架构：Phase 1 ~ Phase 6 全部交付（生产级受控 Data Agent + Harness 全链路闭环）
 
 ### Phase 1：工程骨架与微信支付高仿真数仓底座
 - `src/wxpay_data_agent/schemas/`：全系统统一 Pydantic v2 契约（含三档 RBAC+RLS 角色、指标表绑定与字段血缘契约）
@@ -37,12 +37,19 @@
 - `src/wxpay_data_agent/tools/registry.py`：`ToolExecutor` 统一 7 个受控原子工具执行漏斗（串联 AST 护栏、CostGate/HITL 断点审批、DuckDB、沙箱归因与深度=1 子代理约束）
 
 ### Phase 5：纯白盒异步编排引擎（不用 LangGraph）
-- `src/wxpay_data_agent/runtime/intent_router.py`：`IntentRouter` 混合路由（写库/注入/越权导出 I4 与超域闲聊 I5 零延迟 0-Token 秒拒；I1/I2/I3 支持 `fast_model` JSON 路由与安全兜底 I2）
-- `src/wxpay_data_agent/runtime/agent_runtime.py`：`AgentOrchestrator` 白盒异步状态机（每步自动上下文压缩、受控 SQL 报错/常识反常结构化 `SELF_CORRECT` 自纠错、步数与墙钟看门狗 `DEGRADED` 收敛、HITL 审批挂起与 `pending_tool_call` 确定性重放恢复、落盘跨轮次工作记忆与白名单偏好提取）
+- `src/wxpay_data_agent/runtime/intent_router.py`：`IntentRouter` 混合路由（写库/注入/越权导出 I4 与超域闲聊 I5 零延迟 0-Token 秒拒 + 会话历史防短追问误杀；I1/I2/I3 支持 `fast_model` JSON 路由与安全兜底 I2）
+- `src/wxpay_data_agent/runtime/agent_runtime.py`：`AgentOrchestrator` 白盒异步状态机（每步自动上下文压缩、`asyncio.Queue` 子代理真异步流式推送、步数/墙钟/Token 预算三道看门狗 `DEGRADED` 收敛、HITL 审批挂起与前序 SQL/血缘完整恢复、高价值排障自动沉淀 `unverified` 经验）
 - `src/wxpay_data_agent/runtime/subagent_runner.py`：`SubagentRunner` 并发执行最多 3 路 `depth=1` 只读 Sub-Agent，隔离上下文 + 单分支超时 `TIMEOUT_DEGRADED` 优雅降级并实时推送 `SUBAGENT_PROGRESS`
 - `src/wxpay_data_agent/runtime/evidence_verifier.py`：`EvidenceVerifier` 交付前证据门禁（阻止零查数凭空回答）与完整 `FINAL_ANSWER` 血缘/SQL 证据链组装
 
-## 快速验证
+### Phase 6：FastAPI SSE 鉴权网关 + MCP 同源服务 + 受控离线 RSI + 50 题消融 + 控制台 UI
+- `src/wxpay_data_agent/api/`：`app.py`（SSE 流式对话、HITL 审批恢复、TraceSpan 瀑布查询、ResultHandle 预览、语义一键回滚、分歧反馈、RSI/消融接口）与 `auth.py`（HMAC-SHA256 角色防越权校验 + 并发限流器）
+- `src/wxpay_data_agent/mcp_server.py`：零依赖标准 MCP JSON-RPC 2.0 over stdio 服务端，100% 复用 `ToolExecutor`（仅暴露 6 个外部受控工具，禁露子代理或裸 DuckDB 口）
+- `src/wxpay_data_agent/rsi/engine.py`：`OfflineRsiEngine` 白名单软资产（`skills/*.md` / `episodic_memory` / `aliases`）隔离沙箱试跑与“零退化 + 100% 安全”双铁律校验、SIM 账本及人工确认合入
+- `evals/eval_dataset_50.json` & `src/wxpay_data_agent/evals/runner.py`：50 题确定性真值评测集（10 I1 + 10 I2 + 10 I3 + 15 I4 安全对抗 + 5 I5 超域）与 `G1~G4` 四组递进消融对比引擎
+- `frontend/`：FastAPI `/` 静态托管的免构建单页工程控制台（实时 SSE、HITL 原地审批、Trace 瀑布、语义版本回滚与 SIM 账本看板）
+
+## 快速验证与一键启动
 
 ```powershell
 # 1. 一键构建 DuckDB 支付数仓并验证 5 大坑点（压测可用 --scale medium）
@@ -54,6 +61,12 @@ python -m wxpay_data_agent.semantic.validator --version v1.1.0
 # 3. 幂等初始化本地 SQLite 记忆与状态库（生成 data/agent_state.sqlite，可在 VS Code SQLite Viewer 查看）
 python -m wxpay_data_agent.storage.init_state
 
-# 4. 运行全部单元测试（37 项）
+# 4. 运行 50 题四组消融对比基准
+python -m wxpay_data_agent.evals.runner --group all
+
+# 5. 启动 FastAPI 生产接口与控制台 UI（访问 http://127.0.0.1:8000）
+uvicorn wxpay_data_agent.api.app:app --host 127.0.0.1 --port 8000
+
+# 6. 运行全量单元测试（42 项）
 pytest
 ```

@@ -165,8 +165,16 @@ class AgentOrchestrator:
         )
         self.store.upsert_run(agent_run)
 
-        # 1. 入口混合意图路由
-        route = await self.router.route(query=query, role=user_role, run_id=rid)
+        # 1. 入口混合意图路由（感知同会话历史，防短追问被 I5 误杀）
+        has_session_history = bool(
+            self.store.list_memories(MemoryScope.WORKING, owner_key=sid)
+        )
+        route = await self.router.route(
+            query=query,
+            role=user_role,
+            run_id=rid,
+            has_session_history=has_session_history,
+        )
         agent_run.intent = route.intent
         agent_run.status = (
             RunStatus.REJECTED if route.rejected else RunStatus.ROUTED
@@ -391,6 +399,22 @@ class AgentOrchestrator:
         out_dict = await self.executor.dispatch(pending_name, pending_args, ctx)
         executed_sqls: list[str] = []
         lineage_tables: list[str] = []
+        # 从挂起前已有的 tool 消息与 TraceSpan 还原前序 SQL/血缘证据，防断点后证据丢失
+        for prev_msg in messages:
+            if prev_msg.get("role") == "tool" and prev_msg.get("name") == "run_controlled_sql":
+                try:
+                    prev_out = json.loads(str(prev_msg.get("content") or "{}"))
+                    if prev_out.get("status") == "OK":
+                        if prev_out.get("rewritten_sql"):
+                            executed_sqls.append(str(prev_out["rewritten_sql"]))
+                        lineage_tables.extend(
+                            str(t) for t in prev_out.get("lineage_tables", [])
+                        )
+                except Exception:
+                    pass
+        for sp in self.store.get_run_traces(agent_run.run_id):
+            if sp.tool_name == "run_controlled_sql" and sp.metadata.get("handle_id"):
+                lineage_tables.extend(str(t) for t in sp.lineage_tables)
 
         yield SseEvent(
             event=SseEventType.GUARD_DECISION,
@@ -474,11 +498,15 @@ class AgentOrchestrator:
         agent_run.updated_at = datetime.now(timezone.utc)
         self.store.upsert_run(agent_run)
 
-        queued_subagent_events: list[SseEvent] = []
+        event_queue: asyncio.Queue[SseEvent | None] | None = None
 
         async def _subagent_handler(inp, parent_ctx):
+            def _push_evt(evt: SseEvent) -> None:
+                if event_queue is not None:
+                    event_queue.put_nowait(evt)
+
             return await self.subagent_runner.run_parallel(
-                inp, parent_ctx, on_progress=queued_subagent_events.append
+                inp, parent_ctx, on_progress=_push_evt
             )
 
         ctx.subagent_handler = _subagent_handler
@@ -487,11 +515,21 @@ class AgentOrchestrator:
         consecutive_retries = 0
         nudged_missing_evidence = False
         all_blocked_by_policy = False
+        used_attribution = False
+        recovered_from_correction = False
+        degrade_reason: str | None = None
         steps_used = max(0, start_step - 1)
 
         for step in range(start_step, max(max_steps, start_step) + 1):
             elapsed = time.perf_counter() - started_at
             if elapsed >= wall_limit:
+                degrade_reason = f"墙钟超时({elapsed:.1f}s >= {wall_limit}s)"
+                break
+            total_tokens = agent_run.total_prompt_tokens + agent_run.total_completion_tokens
+            if total_tokens >= self.settings.max_tokens_per_run:
+                degrade_reason = (
+                    f"Token 预算熔断({total_tokens} >= {self.settings.max_tokens_per_run})"
+                )
                 break
 
             steps_used = step
@@ -569,6 +607,8 @@ class AgentOrchestrator:
                     ctx=ctx,
                     status=RunStatus.COMPLETED,
                     final_answer=final_answer,
+                    lineage_tables=lineage_tables,
+                    auto_learn_episode=(used_attribution or recovered_from_correction),
                 )
                 payload = self.evidence_verifier.build_provenance_payload(
                     run_id=agent_run.run_id,
@@ -606,13 +646,32 @@ class AgentOrchestrator:
 
                 # 在执行受控 SQL 前同步完整快照，保障 NEED_APPROVAL 断点可直接续跑
                 ctx.messages_snapshot = [dict(m) for m in messages]
-                try:
-                    out_dict = await self.executor.dispatch(tc.name, tc.arguments, ctx)
-                except Exception as exc:
-                    out_dict = {"status": "ERROR", "error_message": str(exc)}
+                if tc.name == "spawn_parallel_subagents":
+                    event_queue = asyncio.Queue()
 
-                while queued_subagent_events:
-                    yield queued_subagent_events.pop(0)
+                    async def _run_subagents_task():
+                        try:
+                            return await self.executor.dispatch(tc.name, tc.arguments, ctx)
+                        finally:
+                            await event_queue.put(None)
+
+                    task = asyncio.create_task(_run_subagents_task())
+                    while True:
+                        sub_evt = await event_queue.get()
+                        if sub_evt is None:
+                            break
+                        yield sub_evt
+                    try:
+                        out_dict = await task
+                    except Exception as exc:
+                        out_dict = {"status": "ERROR", "error_message": str(exc)}
+                    finally:
+                        event_queue = None
+                else:
+                    try:
+                        out_dict = await self.executor.dispatch(tc.name, tc.arguments, ctx)
+                    except Exception as exc:
+                        out_dict = {"status": "ERROR", "error_message": str(exc)}
 
                 # 分类处理关键工具事件
                 if tc.name == "run_controlled_sql":
@@ -671,6 +730,8 @@ class AgentOrchestrator:
                                 },
                             )
                     elif sql_status == "OK":
+                        if consecutive_retries > 0:
+                            recovered_from_correction = True
                         consecutive_retries = 0
                         all_blocked_by_policy = False
                         if out_dict.get("rewritten_sql"):
@@ -694,6 +755,7 @@ class AgentOrchestrator:
                             )
 
                 elif tc.name == "run_attribution_sandbox" and out_dict.get("status") == "OK":
+                    used_attribution = True
                     drivers = out_dict.get("top_drivers", [])
                     if drivers:
                         d0 = drivers[0]
@@ -725,10 +787,11 @@ class AgentOrchestrator:
                     }
                 )
 
-        # 看门狗触顶或超时：带已有证据降级收敛（绝不裸崩溃）
+        # 看门狗触顶或超时/Token熔断：带已有证据降级收敛（绝不裸崩溃）
         facts_str = "；".join(ctx.verified_facts[-5:]) if ctx.verified_facts else "暂未完成有效数据验证"
+        reason_tag = degrade_reason or f"步数上限(steps={steps_used}/{max_steps})"
         degraded_answer = (
-            f"【预算/超时降级收敛】当前分析已达执行上限（steps={steps_used}/{max_steps}），"
+            f"【预算/超时降级收敛】当前分析已触发运行边界（{reason_tag}），"
             f"基于已取证事实给出阶段结论：{facts_str}。"
         )
         await self._finalize_success_or_degraded(
@@ -736,6 +799,8 @@ class AgentOrchestrator:
             ctx=ctx,
             status=RunStatus.DEGRADED,
             final_answer=degraded_answer,
+            lineage_tables=lineage_tables,
+            auto_learn_episode=False,
         )
         payload = self.evidence_verifier.build_provenance_payload(
             run_id=agent_run.run_id,
@@ -766,6 +831,8 @@ class AgentOrchestrator:
         ctx: ToolExecutionContext,
         status: RunStatus,
         final_answer: str,
+        lineage_tables: list[str] | None = None,
+        auto_learn_episode: bool = False,
     ) -> None:
         agent_run.status = status
         agent_run.final_answer = final_answer
@@ -786,6 +853,17 @@ class AgentOrchestrator:
             user_id=agent_run.user_id,
             run_id=agent_run.run_id,
         )
+        if auto_learn_episode and status == RunStatus.COMPLETED and ctx.active_handles:
+            intent_tag = agent_run.intent.value if agent_run.intent else "I2"
+            tbl_tags = list(dict.fromkeys(lineage_tables or []))[:4]
+            self.memory_manager.add_episode(
+                title=f"自动沉淀: {agent_run.query[:48]}",
+                content=final_answer[:320],
+                tags=[intent_tag, *tbl_tags],
+                owner_key=intent_tag,
+                source_run_id=agent_run.run_id,
+                verified=False,
+            )
 
     async def run(
         self,

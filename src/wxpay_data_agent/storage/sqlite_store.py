@@ -668,6 +668,17 @@ class SqliteStateStore:
             for r in rows
         ]
 
+    def resolve_divergences(self, divergence_ids: list[str]) -> int:
+        if not divergence_ids:
+            return 0
+        placeholders = ",".join("?" for _ in divergence_ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE divergence_logs SET resolved = 1 WHERE divergence_id IN ({placeholders})",
+                tuple(divergence_ids),
+            )
+            return int(cur.rowcount)
+
     # ---- 自改进账本（SimLedger）----
     def append_sim_ledger(self, entry: SimLedger) -> None:
         with self._connect() as conn:
