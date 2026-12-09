@@ -1,4 +1,4 @@
-"""Centralized runtime configuration loaded from environment variables."""
+"""集中式运行时配置中心：从环境变量加载所有系统开关、路径与预算参数。"""
 
 from __future__ import annotations
 
@@ -23,13 +23,13 @@ def _env_float(key: str, default: float) -> float:
 
 
 class Settings(BaseModel):
-    """Typed application settings shared across Runtime, Sandbox, API, and MCP."""
+    """在 Runtime、Sandbox、API 与 MCP 之间共用的强类型应用配置。"""
 
     project_root: Path = Field(
         default_factory=lambda: Path(__file__).resolve().parents[2]
     )
 
-    # LLM Gateway
+    # 大模型网关配置（OpenAI 兼容接口）
     openai_base_url: str = Field(
         default_factory=lambda: _env_str(
             "OPENAI_BASE_URL", "https://api.deepseek.com/v1"
@@ -46,7 +46,7 @@ class Settings(BaseModel):
     )
     llm_mode: str = Field(default_factory=lambda: _env_str("LLM_MODE", "live"))
 
-    # Storage paths (relative to project_root unless absolute)
+    # 存储路径配置（默认相对于项目根目录，支持传绝对路径）
     warehouse_db_path: Path = Field(
         default_factory=lambda: Path(
             _env_str("WAREHOUSE_DB_PATH", "data/wxpay_warehouse.duckdb")
@@ -64,7 +64,7 @@ class Settings(BaseModel):
         default_factory=lambda: Path(_env_str("TRACE_LOG_DIR", "data/traces"))
     )
 
-    # Sandbox & guardrails
+    # 沙箱与安全护栏阈值配置
     sandbox_mode: str = Field(
         default_factory=lambda: _env_str("SANDBOX_MODE", "docker")
     )
@@ -83,7 +83,7 @@ class Settings(BaseModel):
         default_factory=lambda: _env_int("APPROVAL_TTL_SECONDS", 600)
     )
 
-    # Runtime budgets & watchdogs
+    # Runtime 看门狗预算与超时配置
     max_steps_fast: int = Field(
         default_factory=lambda: _env_int("MAX_STEPS_FAST", 4)
     )
@@ -130,5 +130,5 @@ class Settings(BaseModel):
 
 
 def get_settings() -> Settings:
-    """Create a Settings snapshot from current environment variables."""
+    """基于当前环境变量构造一份 Settings 配置快照。"""
     return Settings()

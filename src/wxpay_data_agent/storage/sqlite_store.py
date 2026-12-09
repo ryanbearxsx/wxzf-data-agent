@@ -1,4 +1,4 @@
-"""SQLite state store for AgentRuns, Checkpoints, HITL Approvals, Memory, Traces, and RSI."""
+"""SQLite 状态存储层：持久化 AgentRun、每步快照、HITL 防重放审批单、三层记忆、Trace 与 RSI 账本。"""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def _parse_dt(raw: str | None) -> datetime | None:
 
 
 class SqliteStateStore:
-    """Thread-safe WAL SQLite store backing Runtime state, HITL locks, Memory, and RSI."""
+    """线程安全的 WAL 模式 SQLite 存储：支撑 Runtime 状态、HITL 乐观锁、记忆与 RSI 进化账本。"""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -186,7 +186,7 @@ class SqliteStateStore:
                 """
             )
 
-    # ---- AgentRun ----
+    # ---- 会话运行实例（AgentRun）----
     def upsert_run(self, run: AgentRun) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -248,7 +248,7 @@ class SqliteStateStore:
             updated_at=_parse_dt(row["updated_at"]),
         )
 
-    # ---- StepCheckpoint ----
+    # ---- 每步状态快照（StepCheckpoint）----
     def save_checkpoint(self, cp: StepCheckpoint) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -311,7 +311,7 @@ class SqliteStateStore:
             created_at=_parse_dt(row["created_at"]),
         )
 
-    # ---- ApprovalTicket (Optimistic Lock + SQL SHA-256 Anti-Replay) ----
+    # ---- HITL 人工审批单（乐观锁 + SQL SHA-256 防重放）----
     def create_approval_ticket(self, ticket: ApprovalTicket) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -374,13 +374,13 @@ class SqliteStateStore:
         decision_comment: str = "",
         now: datetime | None = None,
     ) -> bool:
-        """Optimistic-lock transition: only PENDING and unexpired tickets can transition once."""
+        """乐观锁状态流转：仅当审批单处于 PENDING 且未过有效期时，才允许一次性审批通过或驳回。"""
         if target_status not in (ApprovalStatus.APPROVED, ApprovalStatus.REJECTED):
             raise ValueError(f"Unsupported decision status: {target_status}")
         now_dt = now or datetime.now(timezone.utc)
         now_iso = _iso(now_dt)
         with self._connect() as conn:
-            # First mark expired if past TTL
+            # 先将已超时的 PENDING 审批单自动标记为 EXPIRED
             conn.execute(
                 """
                 UPDATE approval_tickets
@@ -419,7 +419,7 @@ class SqliteStateStore:
         sql_sha256: str,
         now: datetime | None = None,
     ) -> bool:
-        """One-time atomic resume lock verifying ticket approval + SQL hash + checkpoint match."""
+        """一次性原子唤醒消费锁：同时校验审批通过状态 + SQL SHA-256 哈希 + 快照 ID 完全一致。"""
         now_iso = _iso(now or datetime.now(timezone.utc))
         with self._connect() as conn:
             cursor = conn.execute(
@@ -442,7 +442,7 @@ class SqliteStateStore:
             )
             return cursor.rowcount == 1
 
-    # ---- MemoryRecord ----
+    # ---- 三层记忆（MemoryRecord）----
     def upsert_memory(self, record: MemoryRecord) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -507,7 +507,7 @@ class SqliteStateStore:
             for r in rows
         ]
 
-    # ---- TraceSpan ----
+    # ---- 全链路追踪（TraceSpan）----
     def append_trace(self, span: TraceSpan) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -564,7 +564,7 @@ class SqliteStateStore:
             for r in rows
         ]
 
-    # ---- DivergenceLog ----
+    # ---- 五类分歧台账（DivergenceLog）----
     def append_divergence(self, log: DivergenceLog) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -611,7 +611,7 @@ class SqliteStateStore:
             for r in rows
         ]
 
-    # ---- SimLedger ----
+    # ---- 自改进账本（SimLedger）----
     def append_sim_ledger(self, entry: SimLedger) -> None:
         with self._connect() as conn:
             conn.execute(

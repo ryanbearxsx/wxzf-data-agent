@@ -1,13 +1,11 @@
-"""Build the deterministic 6-table WeChat Pay simulated data warehouse in DuckDB.
+"""在 DuckDB 中确定性生成 6 张微信支付仿真数仓表（近 30 天、15 万行流水）。
 
-Generates 30 days (2026-11-01 ~ 2026-11-30, 150,000 payment detail rows) with
-4 deterministic, mathematically verified real-world pitfalls:
-  1. Metric trap: ~8% USER_CANCELLED orders (omitting exclusion biases success rate down ~7pp)
-  2. 1:N join trap: ~35% of refunded orders have 2-3 partial refund rows
-  3. Dual-cause incident on Day 28 (2026-11-28) in region='华南' & pay_method='SCAN_QR':
-     valid_pay_success_rate drops ~3.5pp (~70% CH_BANK_B ERR_GATEWAY_TIMEOUT,
-     ~20% RISK_RULE_09 ERR_RISK_BLOCKED, ~10% natural noise)
-  4. Financial PII columns: user_phone, bank_card_no, settlement_account
+固定随机种子生成，并精确预埋 4 个真实业务坑点：
+  1. 口径陷阱：约 8% 的 USER_CANCELLED（用户主动取消）订单，漏剔除会让成功率偏差约 7 个百分点
+  2. 1:N 关联算重陷阱：约 35% 的退款订单拆成 2~3 笔部分退款（直接 JOIN 求和会放大交易额）
+  3. 第 28 天（2026-11-28）华南区扫码支付双因异动：有效成功率骤降约 3.5~4.1 个百分点
+     （约 70% 来自 CH_BANK_B 通道 ERR_GATEWAY_TIMEOUT，约 20% 来自 RISK_RULE_09 误杀，约 10% 自然波动）
+  4. 金融 PII 敏感列：user_phone、bank_card_no、settlement_account 保留原始格式供护栏脱敏
 """
 
 from __future__ import annotations
@@ -78,7 +76,7 @@ def _build_merchants(rng: np.random.Generator, num_merchants: int = 200) -> pd.D
     channel_names = [CHANNELS[idx][1] for idx in channel_idx]
     fee_rates = [CHANNELS[idx][2] for idx in channel_idx]
 
-    # Synthetic settlement bank accounts (PII)
+    # 生成高仿真商户结算账号（PII 敏感列）
     acct_suffixes = rng.integers(10_000_000_000, 99_999_999_999, size=num_merchants)
     settlement_accounts = [f"62148{s}" for s in acct_suffixes]
 
@@ -106,7 +104,7 @@ def _build_orders_and_children(
         for _ in range(ORDERS_PER_DAY)
     ]
 
-    # Pick merchants so region/industry/channel stay realistic
+    # 关联维表抽取商户地区与行业，贴近真实分布
     m_indices = rng.integers(0, len(merchants_df), size=total_orders)
     merchant_ids = merchants_df["merchant_id"].to_numpy()[m_indices]
     regions = merchants_df["region"].to_numpy()[m_indices]
@@ -114,13 +112,13 @@ def _build_orders_and_children(
     pay_methods = rng.choice(PAY_METHODS, size=total_orders, p=PAY_METHOD_WEIGHTS)
     channel_ids = rng.choice(CHANNEL_IDS, size=total_orders, p=CHANNEL_WEIGHTS)
 
-    # Order amounts drawn from lognormal scaled by industry
+    # 按行业均值生成对数正态分布的订单金额
     base_means = np.array([INDUSTRY_AVG_AMOUNT[ind] for ind in industries])
     order_amounts = np.round(
         np.clip(rng.lognormal(mean=np.log(base_means), sigma=0.55), 5.0, 9999.0), 2
     )
 
-    # Baseline status: 8.0% USER_CANCELLED; remaining 92.0% -> 98.2% SUCCESS, 1.8% FAILED
+    # 基线订单状态分布：8.0% 用户主动取消；剩余 92.0% 中 98.2% 成功、1.8% 失败
     u = rng.random(total_orders)
     cancel_cutoff = 0.08
     fail_cutoff = 0.08 + 0.92 * 0.018  # ~0.09656
@@ -138,7 +136,7 @@ def _build_orders_and_children(
         BASE_FAIL_ERRORS, size=int(base_fail_mask.sum()), p=BASE_FAIL_WEIGHTS
     )
 
-    # ---- Pitfall 3: Day 28 (2026-11-28) dual-cause incident in (华南, SCAN_QR) ----
+    # ---- 坑点 3：第 28 天（2026-11-28）在（华南, SCAN_QR）注入双因交织异动 ----
     dt_arr = np.array(dates)
     incident_scope = (
         (dt_arr == INCIDENT_DATE)
@@ -148,13 +146,13 @@ def _build_orders_and_children(
     valid_incident_count = int(
         np.sum(incident_scope & (order_status != "USER_CANCELLED"))
     )
-    # Target ~3.5 percentage point drop in valid success rate
+    # 目标制造约 3.5 个百分点左右的有效成功率下跌
     target_extra_failures = max(20, int(round(valid_incident_count * 0.036)))
     n_bank_b = int(round(target_extra_failures * 0.70))
     n_risk_09 = int(round(target_extra_failures * 0.20))
     n_noise = target_extra_failures - n_bank_b - n_risk_09
 
-    # 70% from CH_BANK_B gateway timeout
+    # 70% 来自 CH_BANK_B 银行通道网关超时
     bank_b_candidates = np.where(
         incident_scope & (channel_ids == "CH_BANK_B") & (order_status == "SUCCESS")
     )[0]
@@ -164,7 +162,7 @@ def _build_orders_and_children(
     order_status[chosen_bank_b] = "FAILED"
     error_code[chosen_bank_b] = "ERR_GATEWAY_TIMEOUT"
 
-    # 20% from RISK_RULE_09 false-positive blocks (across non-CH_BANK_B or any remaining SUCCESS)
+    # 20% 来自风控新规则 RISK_RULE_09 误杀拦截
     risk_candidates = np.where(
         incident_scope & (channel_ids != "CH_BANK_B") & (order_status == "SUCCESS")
     )[0]
@@ -175,7 +173,7 @@ def _build_orders_and_children(
     error_code[chosen_risk_09] = "ERR_RISK_BLOCKED"
     risk_09_set = set(chosen_risk_09.tolist())
 
-    # 10% mild background noise on other channels
+    # 10% 其余通道的轻微背景波动噪音
     noise_candidates = np.where(
         incident_scope & (channel_ids != "CH_BANK_B") & (order_status == "SUCCESS")
     )[0]
@@ -187,7 +185,7 @@ def _build_orders_and_children(
         ["ERR_CHANNEL_BUSY", "ERR_INSUFFICIENT_BALANCE"], size=len(chosen_noise)
     )
 
-    # Synthetic timestamps & PII fields (unmasked in physical table so AST must mask them)
+    # 生成高仿真下单时间戳与未脱敏 PII 字段（专门留给后续 AST 护栏自动改写脱敏）
     seconds_of_day = rng.integers(0, 86400, size=total_orders)
     hours = seconds_of_day // 3600
     mins = (seconds_of_day % 3600) // 60
@@ -223,7 +221,7 @@ def _build_orders_and_children(
         }
     )
 
-    # ---- Pitfall 2: dwd_refund_detail (1:N partial refunds) ----
+    # ---- 坑点 2：生成 dwd_refund_detail（1:N 多笔部分退款陷阱）----
     success_idx = np.where(order_status == "SUCCESS")[0]
     refunded_order_idx = rng.choice(
         success_idx, size=int(len(success_idx) * 0.05), replace=False
@@ -237,15 +235,15 @@ def _build_orders_and_children(
         dt_val = dates[idx]
         roll = rng.random()
         if roll < 0.65:
-            # Single full or partial refund
+            # 65% 为单笔全额或单笔部分退款
             parts = [round(amt * float(rng.uniform(0.3, 1.0)), 2)]
         elif roll < 0.90:
-            # 2 partial refunds (1:2)
+            # 25% 拆分成 2 笔部分退款（1:2）
             p1 = round(amt * float(rng.uniform(0.2, 0.45)), 2)
             p2 = round(amt * float(rng.uniform(0.2, 0.45)), 2)
             parts = [p1, p2]
         else:
-            # 3 partial refunds (1:3)
+            # 10% 拆分成 3 笔部分退款（1:3）
             p1 = round(amt * float(rng.uniform(0.15, 0.30)), 2)
             p2 = round(amt * float(rng.uniform(0.15, 0.30)), 2)
             p3 = round(amt * float(rng.uniform(0.15, 0.30)), 2)
@@ -266,7 +264,7 @@ def _build_orders_and_children(
 
     refunds_df = pd.DataFrame(refund_rows)
 
-    # ---- dwd_risk_intercept_log ----
+    # ---- 生成风控拦截日志表 dwd_risk_intercept_log ----
     risk_rows: list[dict[str, Any]] = []
     log_seq = 1
     risk_blocked_idx = np.where(error_code == "ERR_RISK_BLOCKED")[0]
@@ -289,7 +287,7 @@ def _build_orders_and_children(
         )
         log_seq += 1
 
-    # Add ~0.5% non-blocking CHALLENGE logs for realism
+    # 额外抽 0.5% 成功单生成 CHALLENGE（二次验证通过）日志增加真实感
     challenge_idx = rng.choice(
         success_idx, size=int(len(success_idx) * 0.005), replace=False
     )
@@ -314,7 +312,7 @@ def _build_orders_and_children(
 def build_warehouse(
     db_path: Path | str | None = None, seed: int = 42
 ) -> dict[str, Any]:
-    """Generate the 6-table DuckDB payment data warehouse deterministically."""
+    """确定性构建 6 张表构成的 DuckDB 支付仿真数仓。"""
     t0 = time.perf_counter()
     target_path = Path(db_path) if db_path else get_settings().resolved_warehouse_path
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -345,7 +343,7 @@ def build_warehouse(
             "CREATE TABLE dwd_risk_intercept_log AS SELECT * FROM risk_src"
         )
 
-        # Build child wide table dws_pay_channel_daily with strict 1:N-safe pre-aggregation
+        # 使用 CTE 先把 1:N 退款表和风控表按 order_id 压平为 1:1，再与主表关联生成汇总宽表
         conn.execute(
             """
             CREATE TABLE dws_pay_channel_daily AS
@@ -387,7 +385,7 @@ def build_warehouse(
             """
         )
 
-        # Build child mart ads_merchant_gmv_daily
+        # 生成商户维度应用子表 ads_merchant_gmv_daily
         conn.execute(
             """
             CREATE TABLE ads_merchant_gmv_daily AS
@@ -437,11 +435,11 @@ def build_warehouse(
 
 
 def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, Any]:
-    """Verify all 4 embedded pitfalls mathematically and assert production invariants."""
+    """数学核验 4 个预埋业务坑点与父子表指标对账是否全部准确。"""
     target_path = Path(db_path) if db_path else get_settings().resolved_warehouse_path
     conn = duckdb.connect(str(target_path), read_only=True)
     try:
-        # 1. Pitfall 1: USER_CANCELLED ratio & metric bias
+        # 1. 坑点 1：验证 USER_CANCELLED 占比及漏剔除导致的成功率偏差
         cancel_ratio, naive_rate, valid_rate = conn.execute(
             """
             SELECT
@@ -456,7 +454,7 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
         assert 0.07 <= cancel_ratio <= 0.09, f"Unexpected cancel ratio: {cancel_ratio}"
         assert 6.5 <= bias_pp <= 9.0, f"Unexpected metric bias (pp): {bias_pp}"
 
-        # 2. Pitfall 2: 1:N refund join inflation & parent-child net_gmv reconciliation
+        # 2. 坑点 2：验证 1:N 退款直接 JOIN 的虚高倍数，以及 dws 与 ads 子表净 GMV 精确对账
         multi_refund_ratio = conn.execute(
             """
             WITH c AS (SELECT order_id, COUNT(*) AS cnt FROM dwd_refund_detail GROUP BY order_id)
@@ -475,12 +473,12 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
         assert 0.30 <= multi_refund_ratio <= 0.42, f"Unexpected 1:N ratio: {multi_refund_ratio}"
         assert inflation_ratio >= 1.35, f"1:N join should inflate GMV, got {inflation_ratio}"
 
-        # Parent-child exact net_gmv reconciliation
+        # 父子表 net_gmv 必须精确对账一致
         dws_net_gmv = conn.execute("SELECT ROUND(SUM(net_gmv), 2) FROM dws_pay_channel_daily").fetchone()[0]
         ads_net_gmv = conn.execute("SELECT ROUND(SUM(net_gmv), 2) FROM ads_merchant_gmv_daily").fetchone()[0]
         assert abs(dws_net_gmv - ads_net_gmv) < 0.05, f"DWS ({dws_net_gmv}) != ADS ({ads_net_gmv})"
 
-        # 3. Pitfall 3: Day 28 (2026-11-28) dual-cause incident in (华南, SCAN_QR)
+        # 3. 坑点 3：验证第 28 天（2026-11-28）华南扫码成功率下跌及双因明细计数
         baseline_rate, incident_rate = conn.execute(
             f"""
             SELECT
@@ -495,7 +493,7 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
         drop_pp = (baseline_rate - incident_rate) * 100.0
         assert 2.5 <= drop_pp <= 5.0, f"Unexpected Day 28 drop (pp): {drop_pp}"
 
-        # Verify CH_BANK_B ERR_GATEWAY_TIMEOUT & RISK_RULE_09 presence on Day 28
+        # 核验明细父表中的 CH_BANK_B 超时与 RISK_RULE_09 误杀记录数
         bank_b_timeout_cnt = conn.execute(
             f"""
             SELECT COUNT(*) FROM dwd_pay_order_detail
@@ -513,7 +511,7 @@ def verify_warehouse_pitfalls(db_path: Path | str | None = None) -> dict[str, An
         assert bank_b_timeout_cnt >= 12, f"Too few CH_BANK_B timeouts: {bank_b_timeout_cnt}"
         assert risk_09_cnt >= 4, f"Too few RISK_RULE_09 blocks: {risk_09_cnt}"
 
-        # 4. Pitfall 4: PII columns exist unmasked in physical tables
+        # 4. 坑点 4：核验物理底表/维表中保留了原始未脱敏的金融 PII 字段
         sample_phone, sample_card = conn.execute(
             "SELECT user_phone, bank_card_no FROM dwd_pay_order_detail LIMIT 1"
         ).fetchone()

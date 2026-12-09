@@ -1,1 +1,1 @@
-"""Deterministic synthetic payment data warehouse generator."""
+"""确定性仿真微信支付数仓生成器。"""

@@ -1,4 +1,4 @@
-"""Unified schema exports for wxpay-data-agent."""
+"""wxpay-data-agent 统一契约导出入口。"""
 
 from wxpay_data_agent.schemas.common import (
     ApprovalStatus,
