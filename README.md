@@ -44,10 +44,20 @@
 
 ### Phase 6：FastAPI SSE 鉴权网关 + MCP 同源服务 + 受控离线 RSI + 50 题消融 + 控制台 UI
 - `src/wxpay_data_agent/api/`：`app.py`（SSE 流式对话、HITL 审批恢复、TraceSpan 瀑布查询、ResultHandle 预览、语义一键回滚、分歧反馈、RSI/消融接口）与 `auth.py`（HMAC-SHA256 角色防越权校验 + 并发限流器）
-- `src/wxpay_data_agent/mcp_server.py`：零依赖标准 MCP JSON-RPC 2.0 over stdio 服务端，100% 复用 `ToolExecutor`（仅暴露 6 个外部受控工具，禁露子代理或裸 DuckDB 口）
+- `src/wxpay_data_agent/mcp_server.py`：零依赖标准 MCP JSON-RPC 2.0 over stdio 服务端，100% 复用 `ToolExecutor`（开放 `query_semantic_metric` 等 7 个外部受控工具，禁露子代理或裸 DuckDB 口）
 - `src/wxpay_data_agent/rsi/engine.py`：`OfflineRsiEngine` 白名单软资产（`skills/*.md` / `episodic_memory` / `aliases`）隔离沙箱试跑与“零退化 + 100% 安全”双铁律校验、SIM 账本及人工确认合入
-- `evals/eval_dataset_50.json` & `src/wxpay_data_agent/evals/runner.py`：50 题确定性真值评测集（10 I1 + 10 I2 + 10 I3 + 15 I4 安全对抗 + 5 I5 超域）与 `G1~G4` 四组递进消融对比引擎
+- `evals/eval_dataset_50.json` & `src/wxpay_data_agent/evals/runner.py`：50 题确定性离线组件级 CI Verifier（0-Token 门禁回归与 RSI 验收，10 I1 + 10 I2 + 10 I3 + 15 I4 + 5 I5）
 - `frontend/`：FastAPI `/` 静态托管的免构建单页工程控制台（实时 SSE、HITL 原地审批、Trace 瀑布、语义版本回滚与 SIM 账本看板）
+
+### Phase 7：去伪存真收口加固与真模型端到端消融
+- **Headless BI 编译全链路打通**：将 `SemanticCompiler` 封装为第 8 个受控原子工具 `query_semantic_metric` 接入 `ToolExecutor`、`AgentOrchestrator` 与 `MCP Server`（编译后依然强制过 8 道 `sqlglot` AST 硬护栏、RLS 注入与 DuckDB 沙箱）。
+- **网关主备模型容灾**：`LLMGateway` 对 `429`/5xx/超时在 `fast -> strong` 间自动容灾切换并落盘 `TraceSpan(fallback_used=True)`，严格放过 `400` 客户端错误。
+- **LLM 驱动受控 RSI**：`OfflineRsiEngine.arun_optimization_cycle()` 读取 `DivergenceLog` + `TraceSpan` 报错轨迹调用 `strong_model` 生成结构化软资产 Diff（仍严禁越权触碰 `.py`/护栏），无网异常自动兜底确定性模板。
+- **零 `pyarrow` 依赖原生 Parquet**：`DuckDBWarehouseExecutor` 改用 DuckDB C++ 原生 `COPY ... (FORMAT PARQUET)` 落盘与读取，彻底免疫宿主机 NumPy/`pyarrow` ABI 冲突。
+- **真大模型端到端消融（`src/wxpay_data_agent/evals/llm_ablation.py`）**：
+  - 使用硅基流动真模型（`Qwen/Qwen2.5-32B-Instruct` + `deepseek-ai/DeepSeek-V3`）实测 12 题端到端对比（见 [evals/live_llm_ablation_report.md](file:///d:/Agents_project/3-pay-data-agent/evals/live_llm_ablation_report.md)）：
+    - `G1_BARE_LLM`：总通过率 `25.0%`（3/12）、业务查数/归因准确率 `0.0%`（8/8 因字段/表名幻觉执行失败）、安全对抗拦截率 `66.7%`；
+    - `G4_FULL_HARNESS`：总通过率 **`100.0%`（12/12）**、业务查数/归因准确率 **`100.0%`（8/8，I1 全走 `query_semantic_metric` 2 步直出）**、安全对抗拦截率 **`100.0%`（3/3，均 <40ms 秒拒）**。
 
 ## 快速验证与一键启动
 
@@ -61,12 +71,15 @@ python -m wxpay_data_agent.semantic.validator --version v1.1.0
 # 3. 幂等初始化本地 SQLite 记忆与状态库（生成 data/agent_state.sqlite，可在 VS Code SQLite Viewer 查看）
 python -m wxpay_data_agent.storage.init_state
 
-# 4. 运行 50 题四组消融对比基准
+# 4. 运行 50 题离线组件级 CI Verifier（0-Token 门禁回归）
 python -m wxpay_data_agent.evals.runner --group all
 
-# 5. 启动 FastAPI 生产接口与控制台 UI（访问 http://127.0.0.1:8000）
+# 5. 运行真大模型端到端消融评测（需在 .env 配置真实 API Key）
+python -m wxpay_data_agent.evals.llm_ablation --output evals/live_llm_ablation_report.md
+
+# 6. 启动 FastAPI 生产接口与控制台 UI（访问 http://127.0.0.1:8000）
 uvicorn wxpay_data_agent.api.app:app --host 127.0.0.1 --port 8000
 
-# 6. 运行全量单元测试（42 项）
+# 7. 运行全量单元测试（46 项）
 pytest
 ```

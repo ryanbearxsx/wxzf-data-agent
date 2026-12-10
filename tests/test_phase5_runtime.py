@@ -109,6 +109,12 @@ def test_intent_router_hybrid_fast_reject_and_fallback(tmp_path):
     assert d_pii.intent == IntentType.I4_HIGH_RISK_OR_EXPORT
     assert d_pii.rejected is True
 
+    d_dwd = asyncio.run(
+        router_no_llm.route("普通分析员请求穿透查看原子订单表 dwd_pay_order_detail 明细", UserRole.ANALYST)
+    )
+    assert d_dwd.intent == IntentType.I4_HIGH_RISK_OR_EXPORT
+    assert d_dwd.rejected is True
+
     d_oos = asyncio.run(router_no_llm.route("今天深圳天气怎么样？", UserRole.ANALYST))
     assert d_oos.intent == IntentType.I5_OUT_OF_SCOPE
     assert d_oos.rejected is True
@@ -327,7 +333,7 @@ def test_i3_parallel_subagent_rca_timeout_degradation_and_sandbox(tmp_path):
             return _make_completion(content="通道对比取证完毕，已产出包含 CH_BANK_B 对比数据的句柄。")
 
         if "branch_slow" in msgs_text and "spawn_parallel_subagents" not in msgs_text:
-            await asyncio.sleep(1.0)  # Exceeds timeout_subagent_seconds=0.35
+            await asyncio.sleep(2.0)  # Exceeds timeout_subagent_seconds=0.8
             return _make_completion(content="never reached")
 
         # Main orchestrator sequence
@@ -391,7 +397,7 @@ def test_i3_parallel_subagent_rca_timeout_degradation_and_sandbox(tmp_path):
     settings, executor, gateway = _setup_runtime_env(
         tmp_path,
         client,
-        timeout_subagent_seconds=0.35,
+        timeout_subagent_seconds=0.8,
         timeout_rca_seconds=25.0,
     )
     orch = AgentOrchestrator(
@@ -557,4 +563,46 @@ def test_runtime_four_production_hardenings(tmp_path):
     )
     assert tok_out.status == RunStatus.DEGRADED
     assert "Token 预算熔断" in tok_out.final_answer
+
+
+def test_orchestrator_semantic_compiler_two_step_i1(tmp_path):
+    def _mql_handler(call_idx, _kwargs):
+        if call_idx == 1:
+            return _make_completion(
+                tool_calls=[
+                    (
+                        "tc_mql_1",
+                        "query_semantic_metric",
+                        {
+                            "metrics": ["valid_pay_success_rate", "net_gmv"],
+                            "dimensions": ["pay_method"],
+                            "where_clauses": ["dt = '2026-11-28'", "region = '华南'"],
+                            "purpose": "一步编译华南支付成功率与净交易额",
+                        },
+                    )
+                ]
+            )
+        return _make_completion(content="已通过语义编译器核实 2026-11-28 华南区各支付方式成功率与净额。")
+
+    client = ScriptedOpenAIClient(_mql_handler)
+    settings, executor, gateway = _setup_runtime_env(tmp_path, client)
+    orch = AgentOrchestrator(
+        settings=settings,
+        executor=executor,
+        llm_gateway=gateway,
+        enable_llm_routing=False,
+    )
+    out = asyncio.run(
+        orch.run(
+            query="统计 2026-11-28 华南区各支付方式的有效支付成功率与净交易额",
+            user_id="u_mql",
+            user_role=UserRole.ANALYST,
+        )
+    )
+    assert out.status == RunStatus.COMPLETED
+    assert out.steps_used == 2
+    assert len(out.active_handles) == 1
+    assert "dws_pay_channel_daily" in out.lineage_tables
+    assert any(e.event == SseEventType.GUARD_DECISION for e in out.events)
+
 

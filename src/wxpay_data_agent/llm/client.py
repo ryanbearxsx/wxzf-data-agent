@@ -32,6 +32,16 @@ class LLMResponse(BaseModel):
     completion_tokens: int = 0
     latency_ms: float = 0.0
     from_replay: bool = False
+    fallback_used: bool = False
+
+
+def _is_retryable_exc(exc: Exception) -> bool:
+    if isinstance(exc, (asyncio.TimeoutError, APITimeoutError, APIConnectionError)):
+        return True
+    if isinstance(exc, APIStatusError):
+        status = getattr(exc, "status_code", None)
+        return status is not None and (status == 429 or status >= 500)
+    return False
 
 
 class LLMGateway:
@@ -100,30 +110,53 @@ class LLMGateway:
         if mode not in ("live", "record"):
             raise ValueError(f"Unsupported LLM_MODE '{mode}'; expected live|record|replay")
 
-        raw_resp = await self._call_with_retry(
-            model=model,
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-            response_format=response_format,
-            timeout_seconds=timeout_seconds,
-        )
+        used_model = model
+        fallback_used = False
+        try:
+            raw_resp = await self._call_with_retry(
+                model=model,
+                messages=messages,
+                tools=tools,
+                temperature=temperature,
+                response_format=response_format,
+                timeout_seconds=timeout_seconds,
+            )
+        except Exception as exc:
+            fallback_model = self.resolve_model("strong")
+            if (
+                _is_retryable_exc(exc)
+                and tier == "fast"
+                and fallback_model != model
+            ):
+                raw_resp = await self._call_with_retry(
+                    model=fallback_model,
+                    messages=messages,
+                    tools=tools,
+                    temperature=temperature,
+                    response_format=response_format,
+                    timeout_seconds=timeout_seconds,
+                )
+                used_model = fallback_model
+                fallback_used = True
+            else:
+                raise
 
         if mode == "record":
             self.recorder.save_fixture(
                 req_hash=req_hash,
-                request_preview={"model": model, "messages": messages, "tools": tools},
+                request_preview={"model": used_model, "messages": messages, "tools": tools},
                 response_data=raw_resp,
             )
 
         resp = self._build_response(
             raw_resp,
-            model=model,
+            model=used_model,
             tier=tier,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             from_replay=False,
+            fallback_used=fallback_used,
         )
-        self._record_trace(run_id, step_index, resp)
+        self._record_trace(run_id, step_index, resp, primary_model=model)
         return resp
 
     async def _call_with_retry(
@@ -150,12 +183,15 @@ class LLMGateway:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                completion = await client.chat.completions.create(**kwargs)
+                completion = await asyncio.wait_for(
+                    client.chat.completions.create(**kwargs),
+                    timeout=timeout_seconds + 2.0,
+                )
                 return self._serialize_openai_completion(completion)
-            except (APITimeoutError, APIConnectionError, APIStatusError) as exc:
+            except (asyncio.TimeoutError, APITimeoutError, APIConnectionError, APIStatusError) as exc:
                 status = getattr(exc, "status_code", None)
                 is_retryable = isinstance(
-                    exc, (APITimeoutError, APIConnectionError)
+                    exc, (asyncio.TimeoutError, APITimeoutError, APIConnectionError)
                 ) or (status is not None and (status == 429 or status >= 500))
                 last_exc = exc
                 if not is_retryable or attempt >= self.max_retries:
@@ -199,6 +235,7 @@ class LLMGateway:
         tier: Literal["fast", "strong"],
         latency_ms: float,
         from_replay: bool,
+        fallback_used: bool = False,
     ) -> LLMResponse:
         calls = [ToolCallRequest(**tc) for tc in raw.get("tool_calls", [])]
         return LLMResponse(
@@ -210,10 +247,15 @@ class LLMGateway:
             completion_tokens=int(raw.get("completion_tokens", 0)),
             latency_ms=latency_ms,
             from_replay=from_replay,
+            fallback_used=fallback_used,
         )
 
     def _record_trace(
-        self, run_id: str | None, step_index: int, resp: LLMResponse
+        self,
+        run_id: str | None,
+        step_index: int,
+        resp: LLMResponse,
+        primary_model: str | None = None,
     ) -> None:
         if self.store is None or not run_id:
             return
@@ -228,8 +270,10 @@ class LLMGateway:
                 completion_tokens=resp.completion_tokens,
                 metadata={
                     "model": resp.model,
+                    "primary_model": primary_model or resp.model,
                     "tier": resp.tier,
                     "from_replay": resp.from_replay,
+                    "fallback_used": resp.fallback_used,
                     "tool_call_count": len(resp.tool_calls),
                 },
             )

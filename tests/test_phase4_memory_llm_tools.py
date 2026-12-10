@@ -565,3 +565,106 @@ def test_sqlite_migration_and_init_state_cli(tmp_path):
     assert second["table_counts"]["memory_records"] == 8  # 3 episodic + 4 user + 1 working
     assert second["memory_by_scope"] == {"episodic": 3, "user": 4, "working": 1}
 
+
+# ---- 7. Fast-to-Strong Gateway Failover & query_semantic_metric Tests ----
+def test_gateway_fast_to_strong_failover_and_400_no_failover(tmp_path):
+    class _FailoverClient:
+        def __init__(self) -> None:
+            self.models_called: list[str] = []
+
+            async def _create(**kwargs):
+                m = kwargs["model"]
+                self.models_called.append(m)
+                if m == "fast-test-model":
+                    req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+                    resp = httpx.Response(503, request=req)
+                    raise APIStatusError("upstream 503", response=resp, body=None)
+                if m == "bad-400-fast":
+                    req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+                    resp = httpx.Response(400, request=req)
+                    raise APIStatusError("bad request", response=resp, body=None)
+                msg = SimpleNamespace(content="failover ok", tool_calls=[])
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=msg)],
+                    usage=SimpleNamespace(prompt_tokens=8, completion_tokens=4),
+                )
+
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=_create))
+
+    store = SqliteStateStore(tmp_path / "failover.sqlite")
+    settings = Settings(
+        state_db_path=tmp_path / "failover.sqlite",
+        replay_dir=tmp_path / "rep",
+        fast_model="fast-test-model",
+        strong_model="strong-backup-model",
+        llm_mode="live",
+    )
+    gw = LLMGateway(settings=settings, store=store, client=_FailoverClient(), max_retries=0)
+    resp = asyncio.run(
+        gw.chat(
+            messages=[{"role": "user", "content": "hello"}],
+            tier="fast",
+            run_id="run_fo_1",
+            step_index=1,
+        )
+    )
+    assert resp.fallback_used is True
+    assert resp.model == "strong-backup-model"
+    assert resp.content == "failover ok"
+    traces = store.get_run_traces("run_fo_1")
+    assert traces[0].metadata["fallback_used"] is True
+    assert traces[0].metadata["primary_model"] == "fast-test-model"
+
+    # 400 client error must NOT silently failover
+    settings_400 = settings.model_copy(update={"fast_model": "bad-400-fast"})
+    gw_400 = LLMGateway(settings=settings_400, store=store, client=_FailoverClient(), max_retries=0)
+    with pytest.raises(APIStatusError):
+        asyncio.run(gw_400.chat(messages=[{"role": "user", "content": "bad"}], tier="fast"))
+
+
+def test_tool_executor_query_semantic_metric_and_rls(tmp_path):
+    wh_path = tmp_path / "wh_sem.duckdb"
+    build_warehouse(db_path=wh_path, scale="small", seed=42)
+    settings = Settings(
+        warehouse_db_path=wh_path,
+        state_db_path=tmp_path / "state_sem.sqlite",
+        result_handle_dir=tmp_path / "handles_sem",
+        sandbox_mode="subprocess",
+    )
+    executor = ToolExecutor(settings=settings)
+    ctx_hn = ToolExecutionContext(
+        run_id="run_sem_tool_1",
+        session_id="sess_sem_tool",
+        user_id="u_hn",
+        user_role=UserRole.ANALYST_HUANAN,
+        intent=IntentType.I1_STANDARD_QUERY,
+        step_index=1,
+    )
+    ok_out = asyncio.run(
+        executor.dispatch(
+            "query_semantic_metric",
+            {
+                "metrics": ["valid_pay_success_rate", "net_gmv"],
+                "dimensions": ["dt", "pay_method"],
+                "where_clauses": ["dt = '2026-11-28'"],
+                "purpose": "官方指标编译器测试",
+            },
+            ctx_hn,
+        )
+    )
+    assert ok_out["status"] == "OK"
+    assert "REWRITTEN_RLS" in ok_out["guard_actions"]
+    assert "华南" in (ok_out["rewritten_sql"] or "")
+    assert "dws_pay_channel_daily" in ok_out["lineage_tables"]
+    assert ok_out["row_count"] == 4
+
+    bad_out = asyncio.run(
+        executor.dispatch(
+            "query_semantic_metric",
+            {"metrics": ["nonexistent_fake_metric"]},
+            ctx_hn,
+        )
+    )
+    assert bad_out["status"] == "BLOCKED"
+
+

@@ -39,6 +39,7 @@ from wxpay_data_agent.schemas.tools import (
     InspectTableOutput,
     LoadSkillInput,
     LoadSkillOutput,
+    QuerySemanticMetricInput,
     RecallMemoryInput,
     RecallMemoryOutput,
     RunAttributionSandboxInput,
@@ -50,6 +51,7 @@ from wxpay_data_agent.schemas.tools import (
     SpawnParallelSubagentsInput,
     SpawnParallelSubagentsOutput,
 )
+from wxpay_data_agent.semantic.compiler import SemanticCompiler
 from wxpay_data_agent.semantic.loader import SemanticManager
 from wxpay_data_agent.semantic.retriever import CatalogRetriever
 from wxpay_data_agent.storage.sqlite_store import SqliteStateStore
@@ -76,6 +78,11 @@ _TOOL_SPECS: list[tuple[str, str, type]] = [
         "recall_memory",
         "检索用户偏好记忆或历史成功排障经验记忆（EPISODIC / USER）。",
         RecallMemoryInput,
+    ),
+    (
+        "query_semantic_metric",
+        "优先用于 I1/I2 官方指标查询：经 Headless BI SemanticCompiler 确定性编译（自动选宽表、自动套官方公式防 USER_CANCELLED/1:N 坑点），并强制经 8 道 AST 护栏、RLS 与 DuckDB 沙箱执行。",
+        QuerySemanticMetricInput,
     ),
     (
         "run_controlled_sql",
@@ -161,6 +168,7 @@ class ToolExecutor:
         self.semantic_manager = semantic_manager or SemanticManager(
             self.settings.resolved_semantic_dir
         )
+        self.semantic_compiler = SemanticCompiler(self.semantic_manager)
         self.retriever = CatalogRetriever(self.semantic_manager)
         self.skill_loader = SkillLoader(self.settings.resolved_skills_dir)
         self.memory_manager = MemoryManager(
@@ -295,6 +303,47 @@ class ToolExecutor:
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             metadata={"scope": inp.scope.value, "count": len(out.records)},
         )
+        return out
+
+    # ---- Tool 5B: query_semantic_metric (Headless BI -> run_controlled_sql) ----
+    def query_semantic_metric(
+        self, inp: QuerySemanticMetricInput, ctx: ToolExecutionContext
+    ) -> RunControlledSqlOutput:
+        t0 = time.perf_counter()
+        try:
+            compiled = self.semantic_compiler.compile_query(
+                metrics=inp.metrics,
+                dimensions=inp.dimensions,
+                where_clauses=inp.where_clauses,
+                role=ctx.user_role,
+                order_by_metric=inp.order_by_metric,
+                limit=inp.limit,
+            )
+        except (KeyError, ValueError) as exc:
+            self._record_span(
+                ctx,
+                component="semantic_compiler",
+                tool_name="query_semantic_metric",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                guard_action=GuardAction.BLOCKED_RBAC,
+                metadata={"error": str(exc), "metrics": inp.metrics},
+            )
+            return RunControlledSqlOutput(
+                status=SqlExecutionStatus.BLOCKED,
+                guard_actions=[GuardAction.BLOCKED_RBAC],
+                error_message=str(exc),
+            )
+
+        out = self.run_controlled_sql(
+            RunControlledSqlInput(
+                sql=compiled.sql,
+                dialect="duckdb",
+                purpose=inp.purpose or f"MQL:{','.join(compiled.metrics_used)}",
+            ),
+            ctx,
+        )
+        if compiled.warnings:
+            out.sanity_warnings = list(dict.fromkeys([*compiled.warnings, *out.sanity_warnings]))
         return out
 
     # ---- Tool 5: run_controlled_sql (sole SQL funnel) ----
@@ -599,6 +648,11 @@ class ToolExecutor:
         if tool_name == "recall_memory":
             out = await asyncio.to_thread(
                 self.recall_memory, RecallMemoryInput(**arguments), ctx
+            )
+            return out.model_dump(mode="json")
+        if tool_name == "query_semantic_metric":
+            out = await asyncio.to_thread(
+                self.query_semantic_metric, QuerySemanticMetricInput(**arguments), ctx
             )
             return out.model_dump(mode="json")
         if tool_name == "run_controlled_sql":

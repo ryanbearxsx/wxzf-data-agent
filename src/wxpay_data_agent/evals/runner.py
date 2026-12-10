@@ -1,4 +1,8 @@
-"""50 题确定性地面真值评测集与 G1~G4 四组消融对比基准运行器。"""
+"""50 题离线组件级 CI Verifier（0-Token 确定性组件消融验证，供 pytest 与 RSI 双死线门禁使用）。
+
+说明：本模块用于离线验证语义检索、AST 护栏、沙箱与记忆模块的组合门禁回归；
+如需真实调用大模型的端到端对比消融，请使用 `wxpay_data_agent.evals.llm_ablation`。
+"""
 
 from __future__ import annotations
 

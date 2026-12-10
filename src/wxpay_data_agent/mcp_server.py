@@ -27,6 +27,7 @@ MCP_ALLOWED_TOOLS: tuple[str, ...] = (
     "inspect_table_and_lineage",
     "load_skill",
     "recall_memory",
+    "query_semantic_metric",
     "run_controlled_sql",
     "run_attribution_sandbox",
 )

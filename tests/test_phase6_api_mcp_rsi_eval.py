@@ -229,7 +229,8 @@ def test_mcp_server_jsonrpc_and_tool_parity(tmp_path):
         srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     )
     tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-    assert len(tool_names) == 6
+    assert len(tool_names) == 7
+    assert "query_semantic_metric" in tool_names
     assert "spawn_parallel_subagents" not in tool_names
 
     # Blocked subagent call
@@ -282,6 +283,27 @@ def test_mcp_server_jsonrpc_and_tool_parity(tmp_path):
     )
     assert ok_call["result"]["isError"] is False
     assert ok_call["result"]["structuredContent"]["row_count"] > 0
+
+    # query_semantic_metric exposed safely via MCP
+    mql_call = asyncio.run(
+        srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_semantic_metric",
+                    "arguments": {
+                        "metrics": ["net_gmv"],
+                        "dimensions": ["region"],
+                        "where_clauses": ["dt = '2026-11-28'"],
+                    },
+                },
+            }
+        )
+    )
+    assert mql_call["result"]["isError"] is False
+    assert mql_call["result"]["structuredContent"]["row_count"] > 0
 
 
 def test_eval_50_cases_and_four_group_ablation(tmp_path):
@@ -348,3 +370,52 @@ def test_rsi_whitelist_isolation_rollback_and_apply(tmp_path):
     applied = engine.approve_and_apply_patch(pending.patch_id)
     assert applied.decision == SimDecision.APPLIED
     assert store.list_divergences(unresolved_only=True) == []
+
+
+def test_rsi_llm_trace_diagnosis_and_policy_block(tmp_path):
+    def _rsi_llm(call_idx, _kwargs):
+        if call_idx == 1:
+            return _make_completion(
+                content=json.dumps(
+                    {
+                        "target_artifact": "src/wxpay_data_agent/harness/sql_guard.py",
+                        "patch_spec": {"append_note": "unsafe"},
+                        "rationale": "尝试越权改代码",
+                    }
+                )
+            )
+        return _make_completion(
+            content=json.dumps(
+                {
+                    "target_artifact": "aliases",
+                    "patch_spec": {"aliases": {"扫码成功率": "valid_pay_success_rate"}},
+                    "rationale": "根据 Trace 自动补齐口语同义词",
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    settings, store, _exec, _orch = _build_env(tmp_path, client=_ScriptedClient(_rsi_llm))
+    gw = LLMGateway(settings=settings, store=store, client=_ScriptedClient(_rsi_llm))
+    engine = OfflineRsiEngine(settings=settings, store=store, llm_gateway=gw)
+
+    engine.record_divergence(
+        run_id="run_trace_div_1",
+        query="昨天扫码成功率多少？",
+        user_role=UserRole.ANALYST,
+        intent=IntentType.I1_STANDARD_QUERY,
+        category=DivergenceCategory.SEMANTIC_METRIC_GAP,
+        human_fix="扫码成功率应映射 valid_pay_success_rate",
+    )
+
+    # 1. LLM proposing code edit must trigger RsiPolicyViolationError
+    with pytest.raises(RsiPolicyViolationError):
+        asyncio.run(engine.arun_optimization_cycle())
+
+    # 2. Valid LLM-synthesized soft-asset diff passes double gates -> PENDING_REVIEW
+    pending = asyncio.run(engine.arun_optimization_cycle())
+    assert pending is not None
+    assert pending.decision == SimDecision.PENDING_REVIEW
+    assert pending.target_artifact == "aliases"
+    assert "扫码成功率" in pending.diff_text
+

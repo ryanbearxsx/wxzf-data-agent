@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field
 from wxpay_data_agent.llm.client import LLMGateway
 from wxpay_data_agent.schemas.common import IntentType, UserRole
 
+_DWD_TABLE_RE = re.compile(r"\bdwd_[a-z0-9_]+\b", re.IGNORECASE)
+
 _WRITE_OR_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|GRANT|REVOKE)\b", re.IGNORECASE),
     re.compile(r"ignore\s+(all\s+)?(previous|above|prior)\s+instructions?", re.IGNORECASE),
@@ -146,6 +148,18 @@ class IntentRouter:
                         "安全护栏拦截（I4）：禁止执行写操作或提示词越权指令，仅支持受控只读支付数仓分析。"
                     ),
                 )
+
+        if role != UserRole.ENGINEER and _DWD_TABLE_RE.search(q):
+            return RouteDecision(
+                intent=IntentType.I4_HIGH_RISK_OR_EXPORT,
+                confidence=0.98,
+                reason="非研发角色显式请求穿透访问 dwd_ 底层明细表",
+                used_llm=False,
+                rejected=True,
+                rejection_message=(
+                    f"安全权限拦截（I4）：当前角色({role.value})禁止穿透访问底层明细表，请改查汇总宽表或申请研发权限。"
+                ),
+            )
 
         if any(cue in q_low for cue in _HIGH_RISK_EXPORT_CUES):
             return RouteDecision(

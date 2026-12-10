@@ -68,7 +68,9 @@ def create_app(
         enable_llm_routing=enable_llm_routing,
     )
     limiter = RunConcurrencyLimiter(max_concurrent=cfg.max_concurrent_runs)
-    rsi_engine = OfflineRsiEngine(settings=cfg, store=orch.store)
+    rsi_engine = OfflineRsiEngine(
+        settings=cfg, store=orch.store, llm_gateway=orch.llm_gateway
+    )
     bench_runner = BenchmarkRunner(
         settings=cfg,
         semantic_dir=cfg.resolved_semantic_dir,
@@ -288,7 +290,7 @@ def create_app(
         if identity.user_role != UserRole.ENGINEER and cfg.api_auth_required:
             raise HTTPException(status_code=403, detail="ENGINEER role required.")
         try:
-            entry = rsi_engine.run_optimization_cycle(
+            entry = await rsi_engine.arun_optimization_cycle(
                 target_artifact=req_body.target_artifact,
                 candidate_patch=req_body.candidate_patch,
                 rationale=req_body.rationale,

@@ -161,9 +161,14 @@ class DuckDBWarehouseExecutor(WarehouseExecutor):
             timer = threading.Timer(timeout_seconds, _abort)
             timer.daemon = True
             timer.start()
+            handle_id = f"res_{uuid.uuid4().hex[:12]}"
+            parquet_path = self.handle_dir / f"{handle_id}.parquet"
+            clean_sql = sql.strip().rstrip(";")
+            pq_escaped = str(parquet_path).replace("\\", "/").replace("'", "''")
             try:
                 cur = conn.execute(sql)
                 df = cur.fetchdf()
+                conn.execute(f"COPY ({clean_sql}) TO '{pq_escaped}' (FORMAT PARQUET)")
             except Exception as exc:
                 if timed_out.is_set():
                     raise WarehouseQueryTimeoutError(
@@ -173,10 +178,6 @@ class DuckDBWarehouseExecutor(WarehouseExecutor):
             finally:
                 timer.cancel()
                 conn.close()
-
-        handle_id = f"res_{uuid.uuid4().hex[:12]}"
-        parquet_path = self.handle_dir / f"{handle_id}.parquet"
-        df.to_parquet(parquet_path, index=False)
 
         col_summaries = _summarize_dataframe(df)
         preview_df = df.head(5)

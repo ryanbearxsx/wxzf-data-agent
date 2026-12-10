@@ -85,6 +85,30 @@ class RunControlledSqlInput(BaseModel):
     purpose: str = Field(default="", description="本次查数的业务目的说明")
 
 
+# ---- 工具 5B：query_semantic_metric（Headless BI 确定性编译官方指标，编后仍过 8 道 AST 护栏）----
+class QuerySemanticMetricInput(BaseModel):
+    metrics: list[str] = Field(
+        ...,
+        min_length=1,
+        description=(
+            "官方指标编码列表，如 ['valid_pay_success_rate', 'net_gmv', 'tx_cohort_net_gmv', "
+            "'gross_gmv', 'actual_pay_amount', 'coupon_discount_amount', 'refund_amount', "
+            "'refund_rate', 'valid_orders', 'risk_blocked_orders']"
+        ),
+    )
+    dimensions: list[str] = Field(
+        default_factory=list,
+        description="分组维度列表，如 ['dt', 'region', 'pay_method', 'channel_id', 'industry', 'merchant_mode']",
+    )
+    where_clauses: list[str] = Field(
+        default_factory=list,
+        description="过滤条件列表，如 [\"dt = '2026-11-28'\", \"region = '华南'\"]",
+    )
+    order_by_metric: str | None = Field(default=None, description="按哪个指标降序排列")
+    limit: int = Field(default=100, ge=1, le=1000, description="最大返回行数")
+    purpose: str = Field(default="", description="本次指标查询的业务目的说明")
+
+
 class RunControlledSqlOutput(BaseModel):
     status: SqlExecutionStatus                           # OK / NEED_APPROVAL / BLOCKED / ERROR
     guard_actions: list[GuardAction] = Field(default_factory=list)       # 命中的护栏裁决动作列表

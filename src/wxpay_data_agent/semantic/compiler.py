@@ -25,20 +25,41 @@ class SemanticCompiler:
     def __init__(self, manager: SemanticManager | None = None) -> None:
         self.manager = manager or SemanticManager()
 
+    def _resolve_metric(self, raw_name: str):
+        exact = self.manager.get_metric(raw_name)
+        if exact is not None:
+            return exact
+        cleaned = raw_name.strip().lower()
+        catalog = self.manager.get_catalog()
+        syn_mapped = catalog.entity_synonyms.get(raw_name.strip())
+        if syn_mapped:
+            mapped_metric = self.manager.get_metric(syn_mapped)
+            if mapped_metric is not None:
+                return mapped_metric
+        for m in catalog.metrics:
+            if m.display_name.lower() == cleaned or any(
+                a.lower() == cleaned for a in m.aliases
+            ):
+                return m
+        valid_names = [m.name for m in catalog.metrics]
+        raise KeyError(
+            f"Unknown official metric: '{raw_name}'. Valid metrics: {valid_names}"
+        )
+
     def _select_binding(
         self,
         metric_names: list[str],
         dimensions: list[str],
         role: UserRole,
-    ) -> tuple[str, dict[str, str], list[str], list[str]]:
+    ) -> tuple[str, dict[str, str], list[str], list[str], list[str]]:
         policy = self.manager.get_policy(role)
         dim_set = set(dimensions)
         candidate_sets: list[dict[str, MetricTableBinding]] = []
+        canonical_names: list[str] = []
 
-        for mname in metric_names:
-            metric = self.manager.get_metric(mname)
-            if metric is None:
-                raise KeyError(f"Unknown official metric: {mname}")
+        for raw_name in metric_names:
+            metric = self._resolve_metric(raw_name)
+            canonical_names.append(metric.name)
             if metric.candidate_tables:
                 per_tbl = {b.table_name: b for b in metric.candidate_tables}
             else:
@@ -97,9 +118,9 @@ class SemanticCompiler:
 
         formulas = {
             mname: cs[chosen_table].formula_sql
-            for mname, cs in zip(metric_names, candidate_sets)
+            for mname, cs in zip(canonical_names, candidate_sets)
         }
-        return chosen_table, formulas, joined_tables, warnings
+        return chosen_table, formulas, joined_tables, warnings, canonical_names
 
     def compile_query(
         self,
@@ -111,7 +132,7 @@ class SemanticCompiler:
         limit: int = 100,
     ) -> CompiledQueryResult:
         dims = list(dimensions or [])
-        chosen_table, formulas, joined_tables, warnings = self._select_binding(
+        chosen_table, formulas, joined_tables, warnings, canonical_metrics = self._select_binding(
             metrics, dims, role
         )
 
@@ -157,13 +178,17 @@ class SemanticCompiler:
             sql_parts.append(f"WHERE {' AND '.join(qualified_wheres)}")
         if group_parts:
             sql_parts.append(f"GROUP BY {', '.join(group_parts)}")
-        order_target = order_by_metric or metrics[0]
+        order_target = (
+            self._resolve_metric(order_by_metric).name
+            if order_by_metric
+            else canonical_metrics[0]
+        )
         sql_parts.append(f"ORDER BY {order_target} DESC")
         sql_parts.append(f"LIMIT {int(limit)}")
 
         # Collect column lineage trace
         lineage_chain: list[str] = []
-        for mname in metrics:
+        for mname in canonical_metrics:
             edges = self.manager.trace_column_lineage(chosen_table, mname)
             for e in edges:
                 lineage_chain.append(
@@ -174,7 +199,7 @@ class SemanticCompiler:
             sql=" ".join(sql_parts),
             target_table=chosen_table,
             joined_tables=[chosen_table, *joined_tables],
-            metrics_used=metrics,
+            metrics_used=canonical_metrics,
             dimensions_used=dims,
             column_lineage_chain=lineage_chain,
             warnings=warnings,

@@ -227,8 +227,18 @@ def _run_ratio(
     }
 
 
+def _load_parquet_df(parquet_path: str) -> pd.DataFrame:
+    try:
+        return pd.read_parquet(parquet_path)
+    except ImportError:
+        import duckdb
+
+        with duckdb.connect(":memory:") as conn:
+            return conn.read_parquet(parquet_path).fetchdf()
+
+
 def compute_attribution(payload: dict[str, Any]) -> dict[str, Any]:
-    df = pd.read_parquet(payload["parquet_path"])
+    df = _load_parquet_df(payload["parquet_path"])
     period_col = _pick_period_column(df)
     base_df = df[_match_period_mask(df[period_col], payload["base_period"])]
     target_df = df[_match_period_mask(df[period_col], payload["target_period"])]
