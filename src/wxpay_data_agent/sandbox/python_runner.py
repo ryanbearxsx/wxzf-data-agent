@@ -98,7 +98,7 @@ class AttributionSandboxRunner(ABC):
         self,
         req: RunAttributionSandboxInput,
         parquet_path: Path,
-        timeout_seconds: float = 5.0,
+        timeout_seconds: float = 12.0,
     ) -> RunAttributionSandboxOutput:
         """Execute deterministic attribution over parquet_path and return structured output."""
 
@@ -168,7 +168,7 @@ class DockerSandboxRunner(AttributionSandboxRunner):
         self,
         req: RunAttributionSandboxInput,
         parquet_path: Path,
-        timeout_seconds: float = 5.0,
+        timeout_seconds: float = 12.0,
     ) -> RunAttributionSandboxOutput:
         docker_bin = shutil.which("docker")
         if not docker_bin:
@@ -229,7 +229,7 @@ class SubprocessSandboxRunner(AttributionSandboxRunner):
         self,
         req: RunAttributionSandboxInput,
         parquet_path: Path,
-        timeout_seconds: float = 5.0,
+        timeout_seconds: float = 12.0,
     ) -> RunAttributionSandboxOutput:
         worker_src = self.worker_path.read_text(encoding="utf-8")
         validate_python_ast_safe(worker_src)

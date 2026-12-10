@@ -7,6 +7,31 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+_ENV_LOADED = False
+
+
+def load_project_dotenv(env_path: Path | None = None) -> None:
+    """零依赖幂等读取根目录 .env（不覆盖已显式设置的系统环境变量）。"""
+    global _ENV_LOADED
+    if _ENV_LOADED and env_path is None:
+        return
+    target = env_path or (Path(__file__).resolve().parents[2] / ".env")
+    if target.is_file():
+        for raw_line in target.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.split("#", 1)[0].strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, val)
+    if env_path is None:
+        _ENV_LOADED = True
+
+
+load_project_dotenv()
+
 
 def _env_str(key: str, default: str) -> str:
     return os.getenv(key, default)
@@ -94,9 +119,9 @@ class Settings(BaseModel):
 
     # Runtime 看门狗预算与超时配置
     max_steps_fast: int = Field(
-        default_factory=lambda: _env_int("MAX_STEPS_FAST", 4)
+        default_factory=lambda: _env_int("MAX_STEPS_FAST", 6)
     )
-    max_steps_rca: int = Field(default_factory=lambda: _env_int("MAX_STEPS_RCA", 8))
+    max_steps_rca: int = Field(default_factory=lambda: _env_int("MAX_STEPS_RCA", 10))
     max_steps_subagent: int = Field(
         default_factory=lambda: _env_int("MAX_STEPS_SUBAGENT", 3)
     )
@@ -107,7 +132,7 @@ class Settings(BaseModel):
         default_factory=lambda: _env_int("MAX_CONTEXT_TOKENS", 6000)
     )
     max_tokens_per_run: int = Field(
-        default_factory=lambda: _env_int("MAX_TOKENS_PER_RUN", 24000)
+        default_factory=lambda: _env_int("MAX_TOKENS_PER_RUN", 60000)
     )
     max_concurrent_runs: int = Field(
         default_factory=lambda: _env_int("MAX_CONCURRENT_RUNS", 8)
@@ -119,10 +144,10 @@ class Settings(BaseModel):
         default_factory=lambda: _env_str("API_SHARED_SECRET", "wxpay-dev-secret")
     )
     timeout_fast_seconds: float = Field(
-        default_factory=lambda: _env_float("TIMEOUT_FAST_SECONDS", 8.0)
+        default_factory=lambda: _env_float("TIMEOUT_FAST_SECONDS", 30.0)
     )
     timeout_rca_seconds: float = Field(
-        default_factory=lambda: _env_float("TIMEOUT_RCA_SECONDS", 25.0)
+        default_factory=lambda: _env_float("TIMEOUT_RCA_SECONDS", 60.0)
     )
     timeout_subagent_seconds: float = Field(
         default_factory=lambda: _env_float("TIMEOUT_SUBAGENT_SECONDS", 8.0)
