@@ -37,6 +37,8 @@ class CatalogHit(BaseModel):
 class SearchCatalogOutput(BaseModel):
     hits: list[CatalogHit] = Field(default_factory=list)          # 排序后的候选表列表
     matched_metrics: list[str] = Field(default_factory=list)      # 同步匹配到的官方指标名
+    rewritten_query: str | None = None                            # 低置信度触发在线改写后的查询词
+    retrieval_mode: str = "bm25"                                  # 实际检索模式：bm25 / hybrid_rrf / +rewrite
 
 
 # ---- 工具 2：inspect_table_and_lineage（渐进式按需查看单表字段与血缘）----

@@ -169,7 +169,7 @@ class ToolExecutor:
             self.settings.resolved_semantic_dir
         )
         self.semantic_compiler = SemanticCompiler(self.semantic_manager)
-        self.retriever = CatalogRetriever(self.semantic_manager)
+        self.retriever = CatalogRetriever(self.semantic_manager, settings=self.settings)
         self.skill_loader = SkillLoader(self.settings.resolved_skills_dir)
         self.memory_manager = MemoryManager(
             self.store, max_context_tokens=self.settings.max_context_tokens
@@ -238,7 +238,11 @@ class ToolExecutor:
             component="semantic_catalog",
             tool_name="search_catalog",
             latency_ms=(time.perf_counter() - t0) * 1000.0,
-            metadata={"hits": [h.table_name for h in out.hits]},
+            metadata={
+                "hits": [h.table_name for h in out.hits],
+                "retrieval_mode": out.retrieval_mode,
+                "rewritten_query": out.rewritten_query,
+            },
         )
         return out
 

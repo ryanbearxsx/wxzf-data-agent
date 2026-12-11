@@ -7,8 +7,10 @@ from typing import Any
 __all__ = [
     "CatalogRetriever",
     "CompiledQueryResult",
+    "FastQueryRewriter",
     "GoldenSqlCase",
     "OkapiBM25",
+    "OpenAICompatibleEmbedder",
     "SemanticCompiler",
     "SemanticManager",
     "SemanticValidationReport",
@@ -22,16 +24,26 @@ def __getattr__(name: str) -> Any:
         from wxpay_data_agent.semantic.loader import GoldenSqlCase, SemanticManager
 
         return {"GoldenSqlCase": GoldenSqlCase, "SemanticManager": SemanticManager}[name]
-    if name in ("CatalogRetriever", "OkapiBM25", "tokenize_mixed"):
+    if name in (
+        "CatalogRetriever",
+        "FastQueryRewriter",
+        "OkapiBM25",
+        "OpenAICompatibleEmbedder",
+        "tokenize_mixed",
+    ):
         from wxpay_data_agent.semantic.retriever import (
             CatalogRetriever,
+            FastQueryRewriter,
             OkapiBM25,
+            OpenAICompatibleEmbedder,
             tokenize_mixed,
         )
 
         return {
             "CatalogRetriever": CatalogRetriever,
+            "FastQueryRewriter": FastQueryRewriter,
             "OkapiBM25": OkapiBM25,
+            "OpenAICompatibleEmbedder": OpenAICompatibleEmbedder,
             "tokenize_mixed": tokenize_mixed,
         }[name]
     if name in ("CompiledQueryResult", "SemanticCompiler"):

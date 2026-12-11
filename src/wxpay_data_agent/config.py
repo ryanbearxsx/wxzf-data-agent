@@ -47,6 +47,13 @@ def _env_float(key: str, default: float) -> float:
     return float(raw) if raw is not None else default
 
 
+def _env_bool(key: str, default: bool) -> bool:
+    raw = os.getenv(key)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 class Settings(BaseModel):
     """在 Runtime、Sandbox、API 与 MCP 之间共用的强类型应用配置。"""
 
@@ -70,6 +77,37 @@ class Settings(BaseModel):
         default_factory=lambda: _env_str("STRONG_MODEL", "deepseek-chat")
     )
     llm_mode: str = Field(default_factory=lambda: _env_str("LLM_MODE", "live"))
+
+    # 混合语义检索与在线 Query Rewrite 配置（默认关闭以保证离线零依赖 CI）
+    embedding_enabled: bool = Field(
+        default_factory=lambda: _env_bool("EMBEDDING_ENABLED", False)
+    )
+    embedding_base_url: str = Field(
+        default_factory=lambda: _env_str(
+            "EMBEDDING_BASE_URL",
+            _env_str("OPENAI_BASE_URL", "https://api.deepseek.com/v1"),
+        )
+    )
+    embedding_api_key: str = Field(
+        default_factory=lambda: _env_str(
+            "EMBEDDING_API_KEY", _env_str("OPENAI_API_KEY", "")
+        )
+    )
+    embedding_model: str = Field(
+        default_factory=lambda: _env_str("EMBEDDING_MODEL", "BAAI/bge-m3")
+    )
+    embedding_timeout_seconds: float = Field(
+        default_factory=lambda: _env_float("EMBEDDING_TIMEOUT_SECONDS", 3.0)
+    )
+    embedding_cache_dir: Path = Field(
+        default_factory=lambda: Path(_env_str("EMBEDDING_CACHE_DIR", "data"))
+    )
+    query_rewrite_enabled: bool = Field(
+        default_factory=lambda: _env_bool("QUERY_REWRITE_ENABLED", False)
+    )
+    query_rewrite_timeout_seconds: float = Field(
+        default_factory=lambda: _env_float("QUERY_REWRITE_TIMEOUT_SECONDS", 3.0)
+    )
 
     # 存储路径配置（默认相对于项目根目录，支持传绝对路径）
     warehouse_db_path: Path = Field(
@@ -185,6 +223,10 @@ class Settings(BaseModel):
     @property
     def resolved_replay_dir(self) -> Path:
         return self.resolve_path(self.replay_dir)
+
+    @property
+    def resolved_embedding_cache_dir(self) -> Path:
+        return self.resolve_path(self.embedding_cache_dir)
 
 
 def get_settings() -> Settings:

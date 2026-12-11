@@ -1,19 +1,28 @@
-"""White-box Okapi BM25 + Dimension-Aware Funnel Catalog Retriever & Inspector.
+"""Hybrid Okapi BM25 + Embedding RRF + Dimension-Aware Funnel Catalog Retriever & Inspector.
 
-Ranks purely on semantic signals, TableStatus, TableGrain, Layer Prior, and
-Metric-Dimension binding coverage — with ZERO is_physical bias.
+Ranks purely on semantic signals (BM25 + optional dense Embedding RRF), TableStatus,
+TableGrain, Layer Prior, and Metric-Dimension binding coverage — with ZERO is_physical bias.
+Low-confidence colloquial queries optionally trigger a fast-model Query Rewrite.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
 import re
 import threading
+import uuid
 from collections import Counter
-from typing import Iterable
+from pathlib import Path
+from typing import Any, Iterable
 
+import httpx
 import jieba
+import numpy as np
 
+from wxpay_data_agent.config import Settings, get_settings
 from wxpay_data_agent.schemas.common import (
     TableGrain,
     TableLayer,
@@ -29,6 +38,9 @@ from wxpay_data_agent.schemas.tools import (
 from wxpay_data_agent.semantic.loader import SemanticManager
 
 jieba.setLogLevel(jieba.logging.WARNING)
+
+_RRF_K = 60.0
+_MIN_VEC_COSINE = 0.20
 
 _LAYER_PRIOR: dict[TableLayer, float] = {
     TableLayer.DWS: 0.35,
@@ -134,15 +146,185 @@ class OkapiBM25:
         return scores
 
 
-class CatalogRetriever:
-    """Thread-safe progressive disclosure & dimension-aware catalog retriever."""
+class OpenAICompatibleEmbedder:
+    """Zero-heavy-dependency OpenAI-compatible HTTP embedder returning L2-normalized vectors."""
 
-    def __init__(self, manager: SemanticManager | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str = "BAAI/bge-m3",
+        timeout_seconds: float = 3.0,
+        batch_size: int = 32,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.timeout_seconds = timeout_seconds
+        self.batch_size = max(1, batch_size)
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, 0), dtype=np.float32)
+
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        all_vecs: list[list[float]] = []
+        with httpx.Client(timeout=self.timeout_seconds) as client:
+            for start in range(0, len(texts), self.batch_size):
+                chunk = texts[start : start + self.batch_size]
+                resp = client.post(
+                    f"{self.base_url}/embeddings",
+                    headers=headers,
+                    json={"model": self.model, "input": chunk},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                items = sorted(
+                    payload.get("data") or [],
+                    key=lambda item: int(item.get("index", 0)),
+                )
+                if len(items) != len(chunk):
+                    raise ValueError(
+                        f"Embedding count mismatch: sent {len(chunk)}, got {len(items)}"
+                    )
+                all_vecs.extend(item["embedding"] for item in items)
+
+        mat = np.asarray(all_vecs, dtype=np.float32)
+        if mat.ndim != 2 or mat.shape[0] != len(texts):
+            raise ValueError(f"Unexpected embedding matrix shape: {mat.shape}")
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        return mat / np.clip(norms, 1e-12, None)
+
+
+class FastQueryRewriter:
+    """Lightweight fast-model Query Rewriter triggered only on low-confidence retrieval."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout_seconds: float = 3.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.timeout_seconds = timeout_seconds
+
+    def rewrite(self, query: str, catalog_hint: str = "") -> str | None:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        sys_prompt = (
+            "你是微信支付数据中台检索词改写器。请把用户的口语或业务黑话改写为简洁的数仓检索关键词，"
+            "准确补全隐含的官方指标编码、支付方式(MICROPAY/JSAPI/NATIVE/APP)、地区(华南/华东/华北/西南/华中)"
+            "与物理维度列名(industry/merchant_mode/channel_id/pay_method/error_code/risk_rule_id/pay_dt)。\n"
+            "可用官方指标编码：valid_pay_success_rate(有效支付成功率), net_gmv(净交易额), "
+            "tx_cohort_net_gmv(交易归属日净交易额), gross_gmv(毛交易额), actual_pay_amount(用户实付), "
+            "coupon_discount_amount(立减金), refund_amount(退款金额), refund_rate(退款率), "
+            "valid_orders(有效单量), risk_blocked_orders(风控拦截笔数)。\n"
+            "输出严格 JSON：{\"rewritten_query\": \"改写后的空格分隔标准检索词\"}。"
+        )
+        user_content = f"用户原始提问：{query}"
+        if catalog_hint:
+            user_content += f"\n部分数仓参考信号：{catalog_hint[:400]}"
+
+        try:
+            with httpx.Client(timeout=self.timeout_seconds) as client:
+                resp = client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": self.model,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": user_content},
+                        ],
+                        "temperature": 0.0,
+                        "max_tokens": 120,
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+                resp.raise_for_status()
+                content = (
+                    resp.json()["choices"][0]["message"]["content"] or ""
+                ).strip()
+        except Exception:
+            return None
+
+        if not content:
+            return None
+        if content.startswith("```"):
+            content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.DOTALL).strip()
+        try:
+            parsed = json.loads(content)
+            rewritten = str(parsed.get("rewritten_query") or "").strip()
+            return rewritten or None
+        except Exception:
+            return content[:160].strip() or None
+
+
+class CatalogRetriever:
+    """Thread-safe progressive disclosure & hybrid dimension-aware catalog retriever."""
+
+    def __init__(
+        self,
+        manager: SemanticManager | None = None,
+        settings: Settings | None = None,
+        embedder: Any | None = None,
+        query_rewriter: Any | None = None,
+        cache_dir: Path | str | None = None,
+        rewrite_bm25_threshold: float = 12.0,
+    ) -> None:
         self.manager = manager or SemanticManager()
+        self.settings = settings or get_settings()
+        self.cache_dir = (
+            Path(cache_dir)
+            if cache_dir is not None
+            else self.settings.resolved_embedding_cache_dir
+        )
+        self.rewrite_bm25_threshold = rewrite_bm25_threshold
+
+        if embedder is not None:
+            self.embedder = embedder
+        elif self.settings.embedding_enabled and self.settings.embedding_api_key:
+            self.embedder = OpenAICompatibleEmbedder(
+                base_url=self.settings.embedding_base_url,
+                api_key=self.settings.embedding_api_key,
+                model=self.settings.embedding_model,
+                timeout_seconds=self.settings.embedding_timeout_seconds,
+            )
+        else:
+            self.embedder = None
+
+        if query_rewriter is not None:
+            self.query_rewriter = query_rewriter
+        elif (
+            self.settings.query_rewrite_enabled
+            and self.settings.openai_api_key
+            and self.settings.llm_mode.strip().lower() != "replay"
+        ):
+            self.query_rewriter = FastQueryRewriter(
+                base_url=self.settings.openai_base_url,
+                api_key=self.settings.openai_api_key,
+                model=self.settings.fast_model,
+                timeout_seconds=self.settings.query_rewrite_timeout_seconds,
+            )
+        else:
+            self.query_rewriter = None
+
         self._lock = threading.RLock()
         self._indexed_version: str | None = None
         self._tables: list[TableModel] = []
+        self._doc_texts: list[str] = []
+        self._catalog_hint: str = ""
         self._bm25: OkapiBM25 | None = None
+        self._embedded_hash: str | None = None
+        self._doc_embeddings: np.ndarray | None = None
 
     def _ensure_index(self) -> None:
         with self._lock:
@@ -163,6 +345,7 @@ class CatalogRetriever:
                         f"{m.name} {m.display_name} {' '.join(m.aliases)}"
                     )
 
+            doc_texts: list[str] = []
             corpus_tokens: list[list[str]] = []
             for t in self._tables:
                 # 仅索引列名（不拼冗长列注释），避免宽表因字段文档详尽而被 BM25 文档长度惩罚稀释权重
@@ -179,10 +362,91 @@ class CatalogRetriever:
                         " ".join(metric_by_table.get(t.name, [])),
                     ]
                 )
+                doc_texts.append(doc_text)
                 corpus_tokens.append(tokenize_mixed(doc_text))
 
+            self._doc_texts = doc_texts
+            self._catalog_hint = "；".join(
+                f"{t.name}: {t.description[:40]}"
+                for t in self._tables
+                if t.status == TableStatus.ACTIVE
+            )[:400]
             self._bm25 = OkapiBM25(corpus_tokens)
             self._indexed_version = catalog.version
+            self._embedded_hash = None
+            self._doc_embeddings = None
+
+    def _ensure_embeddings(
+        self, doc_texts: list[str], tables: list[TableModel], version: str
+    ) -> np.ndarray | None:
+        if self.embedder is None or not doc_texts:
+            return None
+
+        model_id = str(getattr(self.embedder, "model", "custom"))
+        hash_payload = json.dumps(
+            {"version": version, "model": model_id, "docs": doc_texts},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        corpus_hash = hashlib.sha256(hash_payload.encode("utf-8")).hexdigest()[:24]
+
+        with self._lock:
+            if (
+                self._doc_embeddings is not None
+                and self._embedded_hash == corpus_hash
+                and self._doc_embeddings.shape[0] == len(doc_texts)
+            ):
+                return self._doc_embeddings
+
+        cache_path = self.cache_dir / f"catalog_embeddings_{version}.npz"
+        if cache_path.is_file():
+            try:
+                with np.load(cache_path, allow_pickle=False) as npz:
+                    cached_hash = str(npz["meta_hash"].item())
+                    embs = np.asarray(npz["embeddings"], dtype=np.float32)
+                if (
+                    cached_hash == corpus_hash
+                    and embs.ndim == 2
+                    and embs.shape[0] == len(doc_texts)
+                    and embs.shape[1] > 0
+                ):
+                    with self._lock:
+                        self._doc_embeddings = embs
+                        self._embedded_hash = corpus_hash
+                    return embs
+            except Exception:
+                pass
+
+        try:
+            embs = np.asarray(self.embedder.embed(doc_texts), dtype=np.float32)
+            if embs.ndim != 2 or embs.shape[0] != len(doc_texts) or embs.shape[1] == 0:
+                return None
+            norms = np.linalg.norm(embs, axis=1, keepdims=True)
+            embs = embs / np.clip(norms, 1e-12, None)
+
+            # Atomic cache persistence (.npz written via file handle to avoid numpy suffix append)
+            try:
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.cache_dir / f".emb_{uuid.uuid4().hex[:8]}.tmp"
+                with open(tmp_path, "wb") as fh:
+                    np.savez(
+                        fh,
+                        embeddings=embs,
+                        meta_hash=np.array(corpus_hash),
+                        table_names=np.array([t.name for t in tables]),
+                    )
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, cache_path)
+            except Exception:
+                pass
+
+            with self._lock:
+                self._doc_embeddings = embs
+                self._embedded_hash = corpus_hash
+            return embs
+        except Exception:
+            return None
 
     def _expand_query_tokens(self, query: str) -> tuple[list[str], list[str], list[str]]:
         catalog = self.manager.get_catalog()
@@ -199,17 +463,65 @@ class CatalogRetriever:
                 tokens.extend(tokenize_mixed(f"{m.name} {m.display_name}"))
         return tokens, matched_metrics, req_dims
 
-    def search_catalog(self, query: str, top_k: int = 6) -> SearchCatalogOutput:
-        """Funnel coarse retrieval using BM25 + Status + Grain + Dimension coverage."""
+    def _score_pass(
+        self, query: str, top_k: int
+    ) -> tuple[list[CatalogHit], list[str], float, bool]:
         with self._lock:
             self._ensure_index()
             assert self._bm25 is not None
             tables_snapshot = list(self._tables)
+            doc_texts_snapshot = list(self._doc_texts)
+            version_snapshot = self._indexed_version or self.manager.get_active_version()
 
+        normalized_query, _ = self.manager.normalize_query(query)
         q_tokens, matched_metrics, req_dims = self._expand_query_tokens(query)
         raw_scores = self._bm25.score_all(q_tokens)
         max_bm25 = max(raw_scores) if raw_scores else 0.0
         catalog = self.manager.get_catalog()
+
+        # Optional dense semantic channel (Fail-Open fallback to pure BM25 on any error)
+        vec_sims: list[float] | None = None
+        doc_embs = self._ensure_embeddings(
+            doc_texts_snapshot, tables_snapshot, version_snapshot
+        )
+        if doc_embs is not None and self.embedder is not None:
+            try:
+                q_mat = np.asarray(
+                    self.embedder.embed([normalized_query]), dtype=np.float32
+                )
+                if q_mat.ndim == 2 and q_mat.shape[0] == 1 and q_mat.shape[1] == doc_embs.shape[1]:
+                    q_vec = q_mat[0]
+                    q_norm = float(np.linalg.norm(q_vec))
+                    if q_norm > 1e-12:
+                        q_vec = q_vec / q_norm
+                    vec_sims = [float(x) for x in (doc_embs @ q_vec)]
+            except Exception:
+                vec_sims = None
+
+        rrf_scores: list[float] | None = None
+        max_rrf = 0.0
+        if vec_sims is not None:
+            bm25_order = sorted(
+                (i for i, s in enumerate(raw_scores) if s > 0.0),
+                key=lambda i: raw_scores[i],
+                reverse=True,
+            )
+            vec_order = sorted(
+                (i for i, s in enumerate(vec_sims) if s >= _MIN_VEC_COSINE),
+                key=lambda i: vec_sims[i],
+                reverse=True,
+            )
+            bm25_rank = {idx: rank for rank, idx in enumerate(bm25_order, start=1)}
+            vec_rank = {idx: rank for rank, idx in enumerate(vec_order, start=1)}
+            rrf_scores = []
+            for idx in range(len(tables_snapshot)):
+                val = 0.0
+                if idx in bm25_rank:
+                    val += 1.0 / (_RRF_K + bm25_rank[idx])
+                if idx in vec_rank:
+                    val += 1.0 / (_RRF_K + vec_rank[idx])
+                rrf_scores.append(val)
+            max_rrf = max(rrf_scores) if rrf_scores else 0.0
 
         # Compute dimension-aware metric binding boost on normalized scale (no is_physical cheating!)
         binding_boost: dict[str, float] = {}
@@ -240,13 +552,18 @@ class CatalogRetriever:
         )
 
         scored_hits: list[CatalogHit] = []
-        for table, bm25_raw in zip(tables_snapshot, raw_scores):
+        for idx, (table, bm25_raw) in enumerate(zip(tables_snapshot, raw_scores)):
             b_boost = binding_boost.get(table.name, 0.0)
-            if bm25_raw <= 0.0 and b_boost <= 0.0:
+            vec_hit = vec_sims is not None and vec_sims[idx] >= _MIN_VEC_COSINE
+            if bm25_raw <= 0.0 and b_boost <= 0.0 and not vec_hit:
                 continue
 
-            bm25_norm = (bm25_raw / max_bm25) if max_bm25 > 0.0 else 0.0
-            total_score = bm25_norm + _LAYER_PRIOR.get(table.layer, 0.0) + b_boost
+            if rrf_scores is not None:
+                base_score = (rrf_scores[idx] / max_rrf) if max_rrf > 0.0 else 0.0
+            else:
+                base_score = (bm25_raw / max_bm25) if max_bm25 > 0.0 else 0.0
+
+            total_score = base_score + _LAYER_PRIOR.get(table.layer, 0.0) + b_boost
             status_adj = _STATUS_ADJUSTMENT.get(table.status, 0.0)
             if table.status == TableStatus.DEPRECATED and wants_legacy:
                 status_adj = 0.25
@@ -280,8 +597,37 @@ class CatalogRetriever:
             )
 
         scored_hits.sort(key=lambda h: h.score, reverse=True)
+        return scored_hits[:top_k], matched_metrics, max_bm25, (vec_sims is not None)
+
+    def search_catalog(self, query: str, top_k: int = 6) -> SearchCatalogOutput:
+        """Funnel coarse retrieval using BM25 + optional Embedding RRF + low-confidence Rewrite."""
+        hits, matched_metrics, max_bm25, used_emb = self._score_pass(query, top_k)
+        rewritten_used: str | None = None
+
+        low_confidence = len(hits) == 0 or (
+            not matched_metrics and max_bm25 < self.rewrite_bm25_threshold
+        )
+        if low_confidence and self.query_rewriter is not None:
+            try:
+                rewritten = self.query_rewriter.rewrite(query, self._catalog_hint)
+            except Exception:
+                rewritten = None
+            if rewritten and rewritten.strip() and rewritten.strip() != query.strip():
+                rewritten_used = rewritten.strip()
+                expanded_query = f"{query} {rewritten_used}"
+                hits2, matched2, _, used_emb2 = self._score_pass(expanded_query, top_k)
+                if hits2:
+                    hits = hits2
+                matched_metrics = list(dict.fromkeys([*matched_metrics, *matched2]))
+                used_emb = used_emb or used_emb2
+
+        base_mode = "hybrid_rrf" if used_emb else "bm25"
+        retrieval_mode = f"{base_mode}+rewrite" if rewritten_used else base_mode
         return SearchCatalogOutput(
-            hits=scored_hits[:top_k], matched_metrics=matched_metrics
+            hits=hits,
+            matched_metrics=matched_metrics,
+            rewritten_query=rewritten_used,
+            retrieval_mode=retrieval_mode,
         )
 
     def inspect_table(

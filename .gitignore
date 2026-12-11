@@ -22,6 +22,8 @@ data/*.sqlite-wal
 data/handles/
 data/traces/
 data/replays/
+data/catalog_embeddings_*.npz
+data/rsi_staged/
 *.parquet
 
 # IDE & OS

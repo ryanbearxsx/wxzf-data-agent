@@ -219,3 +219,114 @@ def test_atomic_rollback_from_v1_1_0_to_v1_0_0(
 
     mgr.switch_version("v1.1.0", validator_fn=gate)
     assert mgr.get_active_version() == "v1.1.0"
+
+
+def test_hybrid_rrf_retrieves_zero_lexical_overlap_query_and_caches_npz(
+    tmp_path: Path,
+):
+    import numpy as np
+
+    class _MockEmbedder:
+        model = "mock-bge-m3"
+
+        def __init__(self) -> None:
+            self.calls: list[int] = []
+
+        def embed(self, texts: list[str]) -> np.ndarray:
+            self.calls.append(len(texts))
+            vecs: list[list[float]] = []
+            for t in texts:
+                if "dws_pay_channel_daily" in t or "墙上贴纸扫一扫" in t:
+                    vecs.append([0.98, 0.15, 0.0, 0.0])
+                elif "ads_merchant_gmv_daily" in t:
+                    vecs.append([0.30, 0.90, 0.0, 0.0])
+                else:
+                    vecs.append([0.05, 0.05, 0.99, 0.0])
+            mat = np.asarray(vecs, dtype=np.float32)
+            return mat / np.linalg.norm(mat, axis=1, keepdims=True)
+
+    mgr = SemanticManager()
+    colloquial_q = "顾客拿手机对着墙上贴纸扫一扫付钱顺不顺畅"
+
+    # Pure BM25 cannot accurately put dws_pay_channel_daily at Top-1 on zero-domain-term slang
+    bm25_only = CatalogRetriever(mgr, cache_dir=tmp_path)
+    bm25_out = bm25_only.search_catalog(colloquial_q, top_k=6)
+    assert bm25_out.retrieval_mode == "bm25"
+    assert not bm25_out.hits or bm25_out.hits[0].table_name != "dws_pay_channel_daily"
+
+    # Hybrid RRF brings dws_pay_channel_daily to Top-1 and caches .npz on disk
+    embedder = _MockEmbedder()
+    hybrid = CatalogRetriever(mgr, embedder=embedder, cache_dir=tmp_path)
+    out1 = hybrid.search_catalog(colloquial_q, top_k=6)
+    assert out1.retrieval_mode == "hybrid_rrf"
+    assert out1.hits[0].table_name == "dws_pay_channel_daily"
+    assert embedder.calls == [56, 1]
+    assert (tmp_path / "catalog_embeddings_v1.1.0.npz").is_file()
+
+    # Fresh retriever instance reuses disk .npz cache (no repeated 56-doc embedding call)
+    embedder2 = _MockEmbedder()
+    hybrid2 = CatalogRetriever(mgr, embedder=embedder2, cache_dir=tmp_path)
+    out2 = hybrid2.search_catalog(colloquial_q, top_k=6)
+    assert out2.hits[0].table_name == "dws_pay_channel_daily"
+    assert embedder2.calls == [1]
+
+
+def test_low_confidence_query_rewrite_activates_dimension_routing(tmp_path: Path):
+    class _MockRewriter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def rewrite(self, query: str, catalog_hint: str = "") -> str | None:
+            self.calls += 1
+            return "华南 行业 industry valid_pay_success_rate 有效支付成功率"
+
+    mgr = SemanticManager()
+    rewriter = _MockRewriter()
+    retriever = CatalogRetriever(
+        mgr, query_rewriter=rewriter, cache_dir=tmp_path, rewrite_bm25_threshold=12.0
+    )
+
+    # Low-confidence slang triggers 1 rewrite and routes to ads_merchant_gmv_daily via industry binding
+    out_slang = retriever.search_catalog("昨天广深买菜卖饭小店收钱畅通度", top_k=6)
+    assert rewriter.calls == 1
+    assert out_slang.retrieval_mode == "bm25+rewrite"
+    assert out_slang.rewritten_query is not None
+    assert "valid_pay_success_rate" in out_slang.matched_metrics
+    assert out_slang.hits[0].table_name == "ads_merchant_gmv_daily"
+
+    # High-confidence query must NOT invoke extra LLM rewrite calls
+    out_normal = retriever.search_catalog(
+        "深分昨天付款码在建行通道的有效支付成功率怎么算？", top_k=6
+    )
+    assert rewriter.calls == 1
+    assert out_normal.retrieval_mode == "bm25"
+    assert out_normal.rewritten_query is None
+    assert out_normal.hits[0].table_name == "dws_pay_channel_daily"
+
+
+def test_hybrid_and_rewrite_fail_open_gracefully_on_network_error(tmp_path: Path):
+    class _FailingEmbedder:
+        model = "failing-bge-m3"
+
+        def embed(self, texts: list[str]):
+            raise TimeoutError("simulated embedding gateway timeout")
+
+    class _FailingRewriter:
+        def rewrite(self, query: str, catalog_hint: str = "") -> str | None:
+            raise ConnectionError("simulated rewrite endpoint unreachable")
+
+    retriever = CatalogRetriever(
+        SemanticManager(),
+        embedder=_FailingEmbedder(),
+        query_rewriter=_FailingRewriter(),
+        cache_dir=tmp_path,
+    )
+    out = retriever.search_catalog("深分昨天付款码的有效支付成功率是多少？", top_k=6)
+    assert out.retrieval_mode == "bm25"
+    assert out.rewritten_query is None
+    assert out.hits[0].table_name == "dws_pay_channel_daily"
+
+    # Even zero-hit query with failing embedder & rewriter does not raise
+    out_empty = retriever.search_catalog("火星陨石坑拓扑结构", top_k=6)
+    assert out_empty.retrieval_mode == "bm25"
+    assert out_empty.hits == []
