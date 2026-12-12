@@ -668,3 +668,147 @@ def test_tool_executor_query_semantic_metric_and_rls(tmp_path):
     assert bad_out["status"] == "BLOCKED"
 
 
+def test_llm_gateway_streaming_ttft_tool_calls_and_cache_telemetry(tmp_path):
+    store = SqliteStateStore(tmp_path / "stream_state.sqlite")
+
+    class _StreamingClient:
+        def __init__(self) -> None:
+            self.call_idx = 0
+
+            async def _create(**kwargs):
+                assert kwargs.get("stream") is True
+                self.call_idx += 1
+                idx = self.call_idx
+
+                async def _aiter():
+                    if idx == 1:
+                        # OpenAI-style incremental tool_calls + cached_tokens usage
+                        yield SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(content="", tool_calls=None)
+                                )
+                            ],
+                            usage=None,
+                        )
+                        await asyncio.sleep(0.015)
+                        yield SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(
+                                        content=None,
+                                        tool_calls=[
+                                            SimpleNamespace(
+                                                index=0,
+                                                id="tc_stream_1",
+                                                function=SimpleNamespace(
+                                                    name="query_semantic_",
+                                                    arguments='{"metrics": ["net_',
+                                                ),
+                                            )
+                                        ],
+                                    )
+                                )
+                            ],
+                            usage=None,
+                        )
+                        yield SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(
+                                        content=None,
+                                        tool_calls=[
+                                            SimpleNamespace(
+                                                index=0,
+                                                id=None,
+                                                function=SimpleNamespace(
+                                                    name="metric",
+                                                    arguments='gmv"]}',
+                                                ),
+                                            )
+                                        ],
+                                    )
+                                )
+                            ],
+                            usage=None,
+                        )
+                        yield SimpleNamespace(
+                            choices=[],
+                            usage=SimpleNamespace(
+                                prompt_tokens=1500,
+                                completion_tokens=20,
+                                prompt_tokens_details=SimpleNamespace(cached_tokens=1024),
+                            ),
+                        )
+                    else:
+                        # DeepSeek-style text deltas + prompt_cache_hit_tokens
+                        await asyncio.sleep(0.01)
+                        yield SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(content="净交易额", tool_calls=None)
+                                )
+                            ],
+                            usage=None,
+                        )
+                        yield SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(content="为 100 万元。", tool_calls=None)
+                                )
+                            ],
+                            usage=SimpleNamespace(
+                                prompt_tokens=1600,
+                                completion_tokens=12,
+                                prompt_cache_hit_tokens=1280,
+                            ),
+                        )
+
+                return _aiter()
+
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=_create))
+
+    settings = Settings(
+        state_db_path=tmp_path / "stream_state.sqlite",
+        llm_mode="live",
+        llm_stream_telemetry=True,
+        fast_model="stream-fast",
+        strong_model="stream-strong",
+    )
+    gw = LLMGateway(settings=settings, store=store, client=_StreamingClient())
+
+    r1 = asyncio.run(
+        gw.chat(
+            messages=[{"role": "user", "content": "查 net_gmv"}],
+            tier="fast",
+            tools=get_openai_tool_schemas(IntentType.I1_STANDARD_QUERY),
+            run_id="run_stream_1",
+            step_index=1,
+        )
+    )
+    assert r1.ttft_ms >= 5.0
+    assert r1.cached_prompt_tokens == 1024
+    assert r1.prompt_tokens == 1500
+    assert len(r1.tool_calls) == 1
+    assert r1.tool_calls[0].id == "tc_stream_1"
+    assert r1.tool_calls[0].name == "query_semantic_metric"
+    assert r1.tool_calls[0].arguments == {"metrics": ["net_gmv"]}
+
+    r2 = asyncio.run(
+        gw.chat(
+            messages=[{"role": "user", "content": "总结"}],
+            tier="strong",
+            run_id="run_stream_1",
+            step_index=2,
+        )
+    )
+    assert r2.content == "净交易额为 100 万元。"
+    assert r2.cached_prompt_tokens == 1280
+    assert r2.tpot_ms >= 0.0
+
+    traces = store.get_run_traces("run_stream_1")
+    assert traces[0].metadata["ttft_ms"] == r1.ttft_ms
+    assert traces[0].metadata["cached_prompt_tokens"] == 1024
+    assert traces[1].metadata["cache_hit_rate"] == 0.8
+
+

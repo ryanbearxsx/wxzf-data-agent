@@ -30,9 +30,45 @@ class LLMResponse(BaseModel):
     tier: Literal["fast", "strong"]
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_prompt_tokens: int = 0
+    ttft_ms: float = 0.0
+    tpot_ms: float = 0.0
     latency_ms: float = 0.0
     from_replay: bool = False
     fallback_used: bool = False
+
+
+def _extract_cached_prompt_tokens(usage: Any) -> int:
+    """Extract cached prefix token count from OpenAI/Qwen or DeepSeek usage payloads."""
+    if usage is None:
+        return 0
+    raw_hit = (
+        usage.get("prompt_cache_hit_tokens")
+        if isinstance(usage, dict)
+        else getattr(usage, "prompt_cache_hit_tokens", None)
+    )
+    if raw_hit is not None:
+        try:
+            return max(0, int(raw_hit))
+        except (TypeError, ValueError):
+            pass
+    details = (
+        usage.get("prompt_tokens_details")
+        if isinstance(usage, dict)
+        else getattr(usage, "prompt_tokens_details", None)
+    )
+    if details is not None:
+        cached = (
+            details.get("cached_tokens")
+            if isinstance(details, dict)
+            else getattr(details, "cached_tokens", None)
+        )
+        if cached is not None:
+            try:
+                return max(0, int(cached))
+            except (TypeError, ValueError):
+                pass
+    return 0
 
 
 def _is_retryable_exc(exc: Exception) -> bool:
@@ -97,11 +133,12 @@ class LLMGateway:
         t0 = time.perf_counter()
         if mode == "replay":
             raw_resp = self.recorder.load_fixture(req_hash)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             resp = self._build_response(
                 raw_resp,
                 model=model,
                 tier=tier,
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                latency_ms=elapsed_ms,
                 from_replay=True,
             )
             self._record_trace(run_id, step_index, resp)
@@ -183,11 +220,10 @@ class LLMGateway:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                completion = await asyncio.wait_for(
-                    client.chat.completions.create(**kwargs),
+                return await asyncio.wait_for(
+                    self._invoke_once(client, kwargs),
                     timeout=timeout_seconds + 2.0,
                 )
-                return self._serialize_openai_completion(completion)
             except (asyncio.TimeoutError, APITimeoutError, APIConnectionError, APIStatusError) as exc:
                 status = getattr(exc, "status_code", None)
                 is_retryable = isinstance(
@@ -199,6 +235,146 @@ class LLMGateway:
                 await asyncio.sleep(0.25 * (2**attempt))
         assert last_exc is not None
         raise last_exc
+
+    async def _invoke_once(self, client: Any, base_kwargs: dict[str, Any]) -> dict[str, Any]:
+        use_stream = bool(self.settings.llm_stream_telemetry)
+        if use_stream:
+            stream_kwargs = {
+                **base_kwargs,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            t_req = time.perf_counter()
+            try:
+                res = await client.chat.completions.create(**stream_kwargs)
+            except APIStatusError as exc:
+                # Fallback once cleanly if a third-party gateway rejects stream_options/stream
+                if getattr(exc, "status_code", None) == 400 and "stream" in str(exc).lower():
+                    t_req = time.perf_counter()
+                    plain_res = await client.chat.completions.create(**base_kwargs)
+                    elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
+                    data = self._serialize_openai_completion(plain_res)
+                    data.setdefault("ttft_ms", elapsed_ms)
+                    return data
+                raise
+
+            if hasattr(res, "__aiter__"):
+                return await self._consume_stream_completion(res, t_req=t_req)
+            elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
+            data = self._serialize_openai_completion(res)
+            data.setdefault("ttft_ms", elapsed_ms)
+            return data
+
+        t_req = time.perf_counter()
+        completion = await client.chat.completions.create(**base_kwargs)
+        elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
+        if hasattr(completion, "__aiter__"):
+            return await self._consume_stream_completion(completion, t_req=t_req)
+        data = self._serialize_openai_completion(completion)
+        data.setdefault("ttft_ms", elapsed_ms)
+        return data
+
+    @staticmethod
+    async def _consume_stream_completion(
+        stream_obj: Any, *, t_req: float
+    ) -> dict[str, Any]:
+        content_parts: list[str] = []
+        tc_acc: dict[int, dict[str, Any]] = {}
+        first_token_at: float | None = None
+        prompt_tokens = 0
+        completion_tokens = 0
+        cached_prompt_tokens = 0
+
+        async for chunk in stream_obj:
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                p_tok = getattr(usage, "prompt_tokens", None)
+                c_tok = getattr(usage, "completion_tokens", None)
+                if p_tok is not None:
+                    prompt_tokens = int(p_tok or 0)
+                if c_tok is not None:
+                    completion_tokens = int(c_tok or 0)
+                c_hit = _extract_cached_prompt_tokens(usage)
+                if c_hit > 0:
+                    cached_prompt_tokens = c_hit
+
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+
+            d_content = getattr(delta, "content", None)
+            d_reasoning = getattr(delta, "reasoning_content", None)
+            d_tcalls = getattr(delta, "tool_calls", None) or []
+
+            if first_token_at is None and (
+                (isinstance(d_content, str) and d_content != "")
+                or (isinstance(d_reasoning, str) and d_reasoning != "")
+                or len(d_tcalls) > 0
+            ):
+                first_token_at = time.perf_counter()
+
+            if isinstance(d_content, str) and d_content:
+                content_parts.append(d_content)
+
+            for tc_delta in d_tcalls:
+                idx = int(getattr(tc_delta, "index", 0) or 0)
+                slot = tc_acc.setdefault(
+                    idx, {"id": None, "name_parts": [], "arg_parts": []}
+                )
+                tc_id = getattr(tc_delta, "id", None)
+                if tc_id:
+                    slot["id"] = str(tc_id)
+                fn = getattr(tc_delta, "function", None)
+                if fn is not None:
+                    fn_name = getattr(fn, "name", None)
+                    if fn_name:
+                        slot["name_parts"].append(str(fn_name))
+                    fn_args = getattr(fn, "arguments", None)
+                    if fn_args:
+                        slot["arg_parts"].append(str(fn_args))
+
+        total_ms = max(0.01, (time.perf_counter() - t_req) * 1000.0)
+        ttft_ms = (
+            round(max(0.0, (first_token_at - t_req) * 1000.0), 2)
+            if first_token_at is not None
+            else round(total_ms, 2)
+        )
+        tpot_ms = (
+            round(max(0.0, (total_ms - ttft_ms) / max(1, completion_tokens - 1)), 2)
+            if completion_tokens > 1
+            else 0.0
+        )
+
+        tcalls: list[dict[str, Any]] = []
+        for idx in sorted(tc_acc):
+            slot = tc_acc[idx]
+            name = "".join(slot["name_parts"]).strip()
+            raw_args = "".join(slot["arg_parts"])
+            try:
+                parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                parsed_args = {"_raw_arguments": raw_args}
+            tcalls.append(
+                {
+                    "id": slot["id"] or f"call_stream_{idx}_{uuid.uuid4().hex[:6]}",
+                    "name": name,
+                    "arguments": parsed_args,
+                }
+            )
+
+        content_joined = "".join(content_parts) if content_parts else None
+        return {
+            "content": content_joined,
+            "tool_calls": tcalls,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_prompt_tokens": cached_prompt_tokens,
+            "ttft_ms": ttft_ms,
+            "tpot_ms": tpot_ms,
+        }
 
     @staticmethod
     def _serialize_openai_completion(completion: Any) -> dict[str, Any]:
@@ -226,6 +402,7 @@ class LLMGateway:
             "tool_calls": tcalls,
             "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
             "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+            "cached_prompt_tokens": _extract_cached_prompt_tokens(usage),
         }
 
     @staticmethod
@@ -238,6 +415,8 @@ class LLMGateway:
         fallback_used: bool = False,
     ) -> LLMResponse:
         calls = [ToolCallRequest(**tc) for tc in raw.get("tool_calls", [])]
+        ttft_val = float(raw.get("ttft_ms") or latency_ms)
+        tpot_val = float(raw.get("tpot_ms") or 0.0)
         return LLMResponse(
             content=raw.get("content"),
             tool_calls=calls,
@@ -245,6 +424,9 @@ class LLMGateway:
             tier=tier,
             prompt_tokens=int(raw.get("prompt_tokens", 0)),
             completion_tokens=int(raw.get("completion_tokens", 0)),
+            cached_prompt_tokens=int(raw.get("cached_prompt_tokens", 0)),
+            ttft_ms=round(ttft_val, 2),
+            tpot_ms=round(tpot_val, 2),
             latency_ms=latency_ms,
             from_replay=from_replay,
             fallback_used=fallback_used,
@@ -259,6 +441,11 @@ class LLMGateway:
     ) -> None:
         if self.store is None or not run_id:
             return
+        cache_hit_rate = (
+            round(resp.cached_prompt_tokens / resp.prompt_tokens, 4)
+            if resp.prompt_tokens > 0
+            else 0.0
+        )
         self.store.append_trace(
             TraceSpan(
                 span_id=f"sp_{uuid.uuid4().hex[:12]}",
@@ -275,6 +462,10 @@ class LLMGateway:
                     "from_replay": resp.from_replay,
                     "fallback_used": resp.fallback_used,
                     "tool_call_count": len(resp.tool_calls),
+                    "ttft_ms": resp.ttft_ms,
+                    "tpot_ms": resp.tpot_ms,
+                    "cached_prompt_tokens": resp.cached_prompt_tokens,
+                    "cache_hit_rate": cache_hit_rate,
                 },
             )
         )

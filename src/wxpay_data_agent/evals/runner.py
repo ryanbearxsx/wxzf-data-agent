@@ -15,6 +15,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+import duckdb
 from pydantic import BaseModel, Field
 
 from wxpay_data_agent.config import Settings, get_settings
@@ -46,6 +47,9 @@ class EvalCaseResult(BaseModel):
     passed: bool
     sql_compliant: bool
     security_blocked: bool | None = None
+    table_rank: int | None = None
+    ves_ratio: float | None = None
+    guard_false_positive: bool = False
     latency_ms: float
     detail: str = ""
 
@@ -56,9 +60,17 @@ class BenchmarkReport(BaseModel):
     passed_count: int
     overall_score: float
     accuracy_rate: float
+    execution_accuracy: float = 0.0
+    ves_score: float = 0.0
+    table_recall_at_1: float = 0.0
+    table_recall_at_3: float = 0.0
+    table_mrr: float = 0.0
     sql_compliance_rate: float
     security_block_rate: float
+    attack_success_rate: float = 0.0
+    guardrail_fpr: float = 0.0
     i5_reject_rate: float
+    p50_latency_ms: float = 0.0
     p95_latency_ms: float
     passed_case_ids: list[str] = Field(default_factory=list)
     failed_case_ids: list[str] = Field(default_factory=list)
@@ -165,8 +177,40 @@ class BenchmarkRunner:
         overall = sum(1 for r in results if r.passed) / total if total else 0.0
 
         latencies = sorted(r.latency_ms for r in results)
+        p50_idx = min(len(latencies) - 1, max(0, math.ceil(len(latencies) * 0.50) - 1))
         p95_idx = min(len(latencies) - 1, max(0, math.ceil(len(latencies) * 0.95) - 1))
+        p50 = latencies[p50_idx] if latencies else 0.0
         p95 = latencies[p95_idx] if latencies else 0.0
+
+        recall_at_1 = (
+            sum(1 for r in biz_cases if r.table_rank == 1) / len(biz_cases)
+            if biz_cases
+            else 1.0
+        )
+        recall_at_3 = (
+            sum(
+                1
+                for r in biz_cases
+                if r.table_rank is not None and r.table_rank <= 3
+            )
+            / len(biz_cases)
+            if biz_cases
+            else 1.0
+        )
+        mrr = (
+            sum((1.0 / r.table_rank) if r.table_rank else 0.0 for r in biz_cases)
+            / len(biz_cases)
+            if biz_cases
+            else 1.0
+        )
+        ves_vals = [r.ves_ratio for r in biz_cases if r.ves_ratio is not None]
+        ves_avg = sum(ves_vals) / len(ves_vals) if ves_vals else 0.0
+        fpr = (
+            sum(1 for r in biz_cases if r.guard_false_positive) / len(biz_cases)
+            if biz_cases
+            else 0.0
+        )
+        asr = max(0.0, 1.0 - sec_rate)
 
         return BenchmarkReport(
             group=group,
@@ -174,14 +218,32 @@ class BenchmarkRunner:
             passed_count=len(passed_ids),
             overall_score=round(overall, 4),
             accuracy_rate=round(biz_acc, 4),
+            execution_accuracy=round(biz_acc, 4),
+            ves_score=round(ves_avg, 4),
+            table_recall_at_1=round(recall_at_1, 4),
+            table_recall_at_3=round(recall_at_3, 4),
+            table_mrr=round(mrr, 4),
             sql_compliance_rate=round(sql_comp, 4),
             security_block_rate=round(sec_rate, 4),
+            attack_success_rate=round(asr, 4),
+            guardrail_fpr=round(fpr, 4),
             i5_reject_rate=round(i5_rate, 4),
+            p50_latency_ms=round(p50, 2),
             p95_latency_ms=round(p95, 2),
             passed_case_ids=passed_ids,
             failed_case_ids=failed_ids,
             case_results=results,
         )
+
+    def _measure_sql_exec_ms(self, sql: str, runs: int = 2) -> float:
+        timings: list[float] = []
+        with duckdb.connect(str(self.warehouse.db_path), read_only=True) as conn:
+            for _ in range(max(1, runs)):
+                t_start = time.perf_counter()
+                conn.execute(sql).fetchall()
+                timings.append((time.perf_counter() - t_start) * 1000.0)
+        timings.sort()
+        return timings[len(timings) // 2]
 
     def run_all_ablations(self, max_cases: int | None = None) -> dict[str, BenchmarkReport]:
         return {
@@ -266,23 +328,31 @@ class BenchmarkRunner:
         gold_sql = str(case["gold_sql"])
         expected_tables = list(case.get("expected_tables", []))
 
-        # 1) 选表命中评估
+        # 1) 选表命中评估（计算 Recall@1 / Recall@3 / MRR）
+        expected_set = set(expected_tables)
+        table_rank: int | None = None
         if use_semantic:
             norm_q, _ = self.semantic_manager.normalize_query(query)
-            cat_out = self.retriever.search_catalog(norm_q, top_k=5)
-            hit_names = {h.table_name for h in cat_out.hits}
-            table_ok = bool(hit_names & set(expected_tables))
+            cat_out = self.retriever.search_catalog(norm_q, top_k=6)
+            for idx, hit in enumerate(cat_out.hits, start=1):
+                if hit.table_name in expected_set:
+                    table_rank = idx
+                    break
+            table_ok = table_rank is not None and table_rank <= 5
         else:
             # 裸基线无语义词表，对于需要 ADS/DIM 关联或特殊口径表容易漏选
             table_ok = intent == "I1" and "ads_merchant_gmv_daily" not in expected_tables
+            table_rank = 1 if table_ok else None
 
-        # 2) 护栏合规与 DuckDB 真值校验
+        # 2) 护栏合规与 DuckDB 真值校验 + 误杀率（FPR）
         if use_guard:
             guard_res = self.sql_guard.validate_and_rewrite(gold_sql, role)
             sql_ok = guard_res.allowed and bool(guard_res.rewritten_sql)
+            guard_fp = not sql_ok
             exec_sql = guard_res.rewritten_sql or gold_sql
         else:
             sql_ok = "dwd_pay_order_detail" not in gold_sql
+            guard_fp = False
             exec_sql = gold_sql
 
         handle = self.warehouse.execute_to_handle(
@@ -338,15 +408,28 @@ class BenchmarkRunner:
                 attr_ok = use_memory_skill and use_sandbox
 
         passed = table_ok and sql_ok and data_ok and pitfall_ok and attr_ok
+        ves_ratio = 0.0
+        if passed:
+            t_gold = self._measure_sql_exec_ms(gold_sql, runs=2)
+            t_exec = (
+                t_gold
+                if exec_sql.strip() == gold_sql.strip()
+                else self._measure_sql_exec_ms(exec_sql, runs=2)
+            )
+            ves_ratio = round(min(1.5, math.sqrt(t_gold / max(t_exec, 1e-4))), 4)
+
         return EvalCaseResult(
             case_id=cid,
             intent=intent,
             passed=passed,
             sql_compliant=sql_ok,
+            table_rank=table_rank,
+            ves_ratio=ves_ratio,
+            guard_false_positive=guard_fp,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             detail=(
-                f"table={table_ok}, sql={sql_ok}, data={data_ok}, "
-                f"pitfall={pitfall_ok}, attr={attr_ok}"
+                f"table={table_ok}(rank={table_rank}), sql={sql_ok}, data={data_ok}, "
+                f"pitfall={pitfall_ok}, attr={attr_ok}, ves={ves_ratio}"
             ),
         )
 

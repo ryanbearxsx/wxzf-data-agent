@@ -59,6 +59,9 @@ class EvidenceVerifier:
         prompt_tokens: int,
         completion_tokens: int,
         degraded: bool = False,
+        avg_ttft_ms: float = 0.0,
+        cached_prompt_tokens: int = 0,
+        self_correct_count: int = 0,
     ) -> dict[str, Any]:
         return {
             "run_id": run_id,
@@ -77,5 +80,8 @@ class EvidenceVerifier:
                 "steps_used": steps_used,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
+                "avg_ttft_ms": round(avg_ttft_ms, 2),
+                "cached_prompt_tokens": cached_prompt_tokens,
+                "self_correct_count": self_correct_count,
             },
         }

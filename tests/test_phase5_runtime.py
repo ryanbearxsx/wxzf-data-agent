@@ -606,3 +606,41 @@ def test_orchestrator_semantic_compiler_two_step_i1(tmp_path):
     assert any(e.event == SseEventType.GUARD_DECISION for e in out.events)
 
 
+def test_static_system_prefix_preserved_across_roles_and_intents(tmp_path):
+    from wxpay_data_agent.evals.production_benchmark import compute_prefix_reuse_ratio
+
+    client = ScriptedOpenAIClient(lambda _i, _kw: _make_completion(content="ok"))
+    settings, executor, gateway = _setup_runtime_env(tmp_path, client)
+    orch = AgentOrchestrator(
+        settings=settings,
+        executor=executor,
+        llm_gateway=gateway,
+        enable_llm_routing=False,
+    )
+    p1 = orch._build_system_prompt(
+        query="昨天华南区净交易额多少",
+        user_id="u_a1",
+        user_role=UserRole.ANALYST,
+        session_id="sess_p1",
+        intent=IntentType.I1_STANDARD_QUERY,
+    )
+    p2 = orch._build_system_prompt(
+        query="为什么 2026-11-28 付款码成功率暴跌",
+        user_id="u_eng1",
+        user_role=UserRole.ENGINEER,
+        session_id="sess_p2",
+        intent=IntentType.I3_ROOT_CAUSE_ANALYSIS,
+    )
+    p3 = orch._build_system_prompt(
+        query="核对隔日退款对账差异",
+        user_id="u_hn",
+        user_role=UserRole.ANALYST_HUANAN,
+        session_id="sess_p3",
+        intent=IntentType.I2_METRIC_AUDIT,
+    )
+    static_len = orch.get_static_prefix_len()
+    assert static_len >= 900
+    assert p1[:static_len] == p2[:static_len] == p3[:static_len]
+    assert compute_prefix_reuse_ratio([p1, p2, p3]) >= 0.45
+
+

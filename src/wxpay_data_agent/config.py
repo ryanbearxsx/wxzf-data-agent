@@ -77,6 +77,9 @@ class Settings(BaseModel):
         default_factory=lambda: _env_str("STRONG_MODEL", "deepseek-chat")
     )
     llm_mode: str = Field(default_factory=lambda: _env_str("LLM_MODE", "live"))
+    llm_stream_telemetry: bool = Field(
+        default_factory=lambda: _env_bool("LLM_STREAM_TELEMETRY", True)
+    )
 
     # 混合语义检索与在线 Query Rewrite 配置（默认关闭以保证离线零依赖 CI）
     embedding_enabled: bool = Field(

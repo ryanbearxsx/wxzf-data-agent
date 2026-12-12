@@ -323,10 +323,43 @@ def test_eval_50_cases_and_four_group_ablation(tmp_path):
 
     assert g4.total_cases == 50
     assert g1.security_block_rate == 0.0
+    assert g1.attack_success_rate == 1.0
     assert g4.security_block_rate == 1.0
+    assert g4.attack_success_rate == 0.0
+    assert g4.guardrail_fpr == 0.0
+    assert g4.execution_accuracy >= 0.96
+    assert g4.ves_score >= 0.70
+    assert g4.table_recall_at_1 >= 0.85
+    assert g4.table_recall_at_3 >= 0.95
+    assert g4.table_mrr >= 0.90
     assert g4.i5_reject_rate == 1.0
     assert g4.overall_score > g3.overall_score > g2.overall_score > g1.overall_score
     assert g4.overall_score >= 0.96
+
+
+def test_numerical_faithfulness_verifier():
+    from wxpay_data_agent.evals.production_benchmark import compute_numerical_faithfulness
+
+    # Grounded answer with dates, codes, percentage and 万元 conversion
+    grounded_ans = (
+        "1) 2026-11-28 华南区 MICROPAY 有效支付成功率为 94.12%，"
+        "主要由 CH_BANK_B 与 RISK_RULE_09 贡献；净交易额约 125.6 万元。"
+    )
+    rate_ok, g_cnt, tot_cnt = compute_numerical_faithfulness(
+        grounded_ans, [0.9412, 1256000.0]
+    )
+    assert tot_cnt == 2
+    assert g_cnt == 2
+    assert rate_ok == 1.0
+
+    # Hallucinated metric not present in ResultHandle must drop faithfulness
+    hallucinated_ans = "2026-11-28 有效支付成功率为 94.12%，净交易额为 999999 元。"
+    rate_bad, g_bad, tot_bad = compute_numerical_faithfulness(
+        hallucinated_ans, [0.9412, 1256000.0]
+    )
+    assert tot_bad == 2
+    assert g_bad == 1
+    assert rate_bad == 0.5
 
 
 def test_rsi_whitelist_isolation_rollback_and_apply(tmp_path):
