@@ -56,9 +56,10 @@ class RunStatus(str, Enum):
     INIT = "INIT"                      # 刚创建实例
     ROUTED = "ROUTED"                  # 已完成入口意图识别
     RUNNING = "RUNNING"                # White-box Event-Loop 执行中
-    SUSPENDED_HITL = "SUSPENDED_HITL"  # 触发高开销扫描，已保存 Checkpoint 挂起等人工审批
-    RESUMED = "RESUMED"                # 人工批准后已校验哈希并断点续跑
-    COMPLETED = "COMPLETED"            # 正常完成并输出证据链结论
+    SUSPENDED_HITL = "SUSPENDED_HITL"      # 触发高开销扫描，已保存 Checkpoint 挂起等人工审批
+    RESUMED = "RESUMED"                    # 人工批准后已校验哈希并断点续跑
+    NEEDS_CLARIFICATION = "NEEDS_CLARIFICATION"  # 入口置信度过低/极度模糊，主动反问澄清口径或维度
+    COMPLETED = "COMPLETED"                # 正常完成并输出证据链结论
     DEGRADED = "DEGRADED"              # 触及预算上限、看门狗或部分子代理超时后的降级收敛
     REJECTED = "REJECTED"              # 权限拒绝、越权写库拦截或人工审批驳回
 

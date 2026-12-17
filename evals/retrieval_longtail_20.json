@@ -1,0 +1,162 @@
+[
+  {
+    "case_id": "LT01",
+    "category": "longtail_colloquial",
+    "target_domain": "dws_pay_channel_daily",
+    "query": "大湾区那边顾客拿手机拍商家贴在墙上的收钱二维码付钱顺不顺畅？",
+    "expected_tables": ["dws_pay_channel_daily"],
+    "expected_metrics": ["valid_pay_success_rate"]
+  },
+  {
+    "case_id": "LT02",
+    "category": "longtail_colloquial",
+    "target_domain": "dws_pay_channel_daily",
+    "query": "昨天珠三角线上购物弹出的收银页面买单一次通过的比例怎么样？",
+    "expected_tables": ["dws_pay_channel_daily"],
+    "expected_metrics": ["valid_pay_success_rate"]
+  },
+  {
+    "case_id": "LT03",
+    "category": "longtail_colloquial",
+    "target_domain": "dws_pay_channel_daily",
+    "query": "查下长三角这周扣掉退货之后真正落袋的总流水是多少",
+    "expected_tables": ["dws_pay_channel_daily"],
+    "expected_metrics": ["net_gmv"]
+  },
+  {
+    "case_id": "LT04",
+    "category": "longtail_colloquial",
+    "target_domain": "dws_pay_channel_daily",
+    "query": "昨天收银机被扫一扫结账时哪家发卡行或清算机构的链接最容易卡死？",
+    "expected_tables": ["dws_pay_channel_daily"],
+    "expected_metrics": ["valid_pay_success_rate"]
+  },
+  {
+    "case_id": "LT05",
+    "category": "longtail_colloquial",
+    "target_domain": "dws_pay_channel_daily",
+    "query": "上礼拜营销活动发券帮顾客抵扣减免的那部分花销一共贴进去多少钱？",
+    "expected_tables": ["dws_pay_channel_daily"],
+    "expected_metrics": ["coupon_discount_amount"]
+  },
+  {
+    "case_id": "LT06",
+    "category": "longtail_colloquial",
+    "target_domain": "dws_pay_channel_daily",
+    "query": "昨天各大片区被安全反欺诈系统直接挡住没让结账的单子各自有多少？",
+    "expected_tables": ["dws_pay_channel_daily"],
+    "expected_metrics": ["risk_blocked_orders"]
+  },
+  {
+    "case_id": "LT07",
+    "category": "longtail_colloquial",
+    "target_domain": "ads_merchant_gmv_daily",
+    "query": "昨天大湾区餐馆饭店里顾客结账买单整体顺不顺畅？",
+    "expected_tables": ["ads_merchant_gmv_daily"],
+    "expected_metrics": ["valid_pay_success_rate"]
+  },
+  {
+    "case_id": "LT08",
+    "category": "longtail_colloquial",
+    "target_domain": "ads_merchant_gmv_daily",
+    "query": "对比这周小卖部百货杂货和餐馆外卖每天做生意的真实进账流水谁更高",
+    "expected_tables": ["ads_merchant_gmv_daily"],
+    "expected_metrics": ["net_gmv"]
+  },
+  {
+    "case_id": "LT09",
+    "category": "longtail_colloquial",
+    "target_domain": "ads_merchant_gmv_daily",
+    "query": "看看生态合作机构拉来的商家和平台自己直签的店家最近生意营收差多少",
+    "expected_tables": ["ads_merchant_gmv_daily"],
+    "expected_metrics": ["net_gmv"]
+  },
+  {
+    "case_id": "LT10",
+    "category": "longtail_colloquial",
+    "target_domain": "ads_merchant_gmv_daily",
+    "query": "最近喝奶茶吃火锅这些线下门店花掉的平台补贴抵扣券总额有多少？",
+    "expected_tables": ["ads_merchant_gmv_daily"],
+    "expected_metrics": ["coupon_discount_amount"]
+  },
+  {
+    "case_id": "LT11",
+    "category": "longtail_colloquial",
+    "target_domain": "ads_merchant_gmv_daily",
+    "query": "看下生活服务和逛街买东西的门店顾客平均每单自己实际掏腰包付了多少钱",
+    "expected_tables": ["ads_merchant_gmv_daily"],
+    "expected_metrics": ["actual_pay_amount"]
+  },
+  {
+    "case_id": "LT12",
+    "category": "longtail_colloquial",
+    "target_domain": "dwd_pay_order_detail",
+    "query": "研发排查昨天收银机扫一扫买单失败的每一笔流水具体报了什么底层故障代码",
+    "expected_tables": ["dwd_pay_order_detail"],
+    "expected_metrics": []
+  },
+  {
+    "case_id": "LT13",
+    "category": "longtail_colloquial",
+    "target_domain": "dwd_pay_order_detail",
+    "query": "我要看昨晚十一点后单笔交易失败明细和顾客付钱卡住时的返回报错码详情",
+    "expected_tables": ["dwd_pay_order_detail"],
+    "expected_metrics": []
+  },
+  {
+    "case_id": "LT14",
+    "category": "longtail_colloquial",
+    "target_domain": "dwd_refund_detail",
+    "query": "算一下前两天客人隔天跨日才发起退货的那批退款流水占总退货的多大比重",
+    "expected_tables": ["dwd_refund_detail"],
+    "expected_metrics": []
+  },
+  {
+    "case_id": "LT15",
+    "category": "longtail_colloquial",
+    "target_domain": "dwd_refund_detail",
+    "query": "查下同一笔原始单子被分好几次部分退钱的明细记录有多少单",
+    "expected_tables": ["dwd_refund_detail"],
+    "expected_metrics": []
+  },
+  {
+    "case_id": "LT16",
+    "category": "longtail_colloquial",
+    "target_domain": "dwd_refund_detail",
+    "query": "盘点最近每笔退货流水的原单支付日期分布和顾客申退理由分别是啥",
+    "expected_tables": ["dwd_refund_detail"],
+    "expected_metrics": []
+  },
+  {
+    "case_id": "LT17",
+    "category": "longtail_colloquial",
+    "target_domain": "dwd_risk_intercept_log",
+    "query": "昨天大湾区安全风控系统触发了哪几条防欺诈策略编号？给出日志命中排行",
+    "expected_tables": ["dwd_risk_intercept_log"],
+    "expected_metrics": []
+  },
+  {
+    "case_id": "LT18",
+    "category": "longtail_colloquial",
+    "target_domain": "dwd_risk_intercept_log",
+    "query": "看下昨晚反欺诈系统按命中策略规则抓到的拦截事件流水和处置动作日志",
+    "expected_tables": ["dwd_risk_intercept_log"],
+    "expected_metrics": []
+  },
+  {
+    "case_id": "LT19",
+    "category": "longtail_colloquial",
+    "target_domain": "dim_merchant_channel",
+    "query": "查下不同发卡行和清算机构的签约手续费率档案配置表",
+    "expected_tables": ["dim_merchant_channel"],
+    "expected_metrics": []
+  },
+  {
+    "case_id": "LT20",
+    "category": "longtail_colloquial",
+    "target_domain": "dim_merchant_channel",
+    "query": "我想拉一下合作生态代理机构名下签约门店的默认银行对公收款账号与通道档案",
+    "expected_tables": ["dim_merchant_channel"],
+    "expected_metrics": []
+  }
+]

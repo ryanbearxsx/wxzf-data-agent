@@ -13,6 +13,12 @@ from wxpay_data_agent.evals.production_benchmark import (
     compute_numerical_faithfulness,
     compute_prefix_reuse_ratio,
 )
+from wxpay_data_agent.evals.retrieval_ablation import (
+    RetrievalAblationReport,
+    RetrievalAblationRunner,
+    RetrievalCaseDetail,
+    RetrievalGroupSummary,
+)
 from wxpay_data_agent.evals.runner import (
     AblationGroup,
     BenchmarkReport,
@@ -32,6 +38,10 @@ __all__ = [
     "ProductionBenchmarkReport",
     "ProductionBenchmarkSuite",
     "PromptCacheComparisonResult",
+    "RetrievalAblationReport",
+    "RetrievalAblationRunner",
+    "RetrievalCaseDetail",
+    "RetrievalGroupSummary",
     "compute_numerical_faithfulness",
     "compute_prefix_reuse_ratio",
 ]

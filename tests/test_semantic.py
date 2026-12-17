@@ -330,3 +330,138 @@ def test_hybrid_and_rewrite_fail_open_gracefully_on_network_error(tmp_path: Path
     out_empty = retriever.search_catalog("火星陨石坑拓扑结构", top_k=6)
     assert out_empty.retrieval_mode == "bm25"
     assert out_empty.hits == []
+    assert out_empty.low_confidence is True
+    assert out_empty.low_confidence_reason == "empty_hits"
+
+
+def test_retrieval_joint_confidence_and_top2_margin_trigger(tmp_path: Path):
+    import numpy as np
+
+    class _MockRewriter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def rewrite(self, query: str, catalog_hint: str = "") -> str | None:
+            self.calls += 1
+            return "dws_pay_channel_daily valid_pay_success_rate 华南"
+
+    class _StrongVecEmbedder:
+        model = "mock-bge-m3-joint"
+
+        def embed(self, texts: list[str]) -> np.ndarray:
+            vecs: list[list[float]] = []
+            for t in texts:
+                if "dws_pay_channel_daily" in t or "强语义无词交集" in t:
+                    vecs.append([0.99, 0.05, 0.0, 0.0])
+                elif "ads_merchant_gmv_daily" in t:
+                    vecs.append([0.10, 0.99, 0.0, 0.0])
+                elif "买菜卖饭" in t:
+                    vecs.append([0.0, 0.0, 0.45, 0.89])
+                else:
+                    vecs.append([0.05, 0.10, 0.99, 0.0])
+            mat = np.asarray(vecs, dtype=np.float32)
+            return mat / np.linalg.norm(mat, axis=1, keepdims=True)
+
+    mgr = SemanticManager()
+    rewriter = _MockRewriter()
+
+    # 1. High BM25 + matched metric -> confident, skips rewriter
+    ret1 = CatalogRetriever(
+        mgr, query_rewriter=rewriter, cache_dir=tmp_path / "c1"
+    )
+    out_high = ret1.search_catalog("深分昨天付款码的有效支付成功率是多少？", top_k=6)
+    assert out_high.low_confidence is False
+    assert out_high.low_confidence_reason is None
+    assert out_high.confidence_score >= 0.70
+    assert rewriter.calls == 0
+
+    # 2. Low BM25 + strong vector cosine (>=0.65) + clear margin -> confident, skips rewriter
+    ret2 = CatalogRetriever(
+        mgr,
+        embedder=_StrongVecEmbedder(),
+        query_rewriter=rewriter,
+        cache_dir=tmp_path / "c2",
+    )
+    out_vec_ok = ret2.search_catalog("强语义无词交集问数", top_k=6)
+    assert out_vec_ok.hits[0].table_name == "dws_pay_channel_daily"
+    assert out_vec_ok.low_confidence is False
+    assert out_vec_ok.confidence_signals["max_vec_sim"] >= 0.65
+    assert rewriter.calls == 0
+
+    # 3. Low BM25 + weak vector cosine (<0.65) -> weak_lexical_and_semantic triggers rewrite
+    ret3 = CatalogRetriever(
+        mgr,
+        embedder=_StrongVecEmbedder(),
+        query_rewriter=rewriter,
+        cache_dir=tmp_path / "c3",
+    )
+    out_weak = ret3.search_catalog("昨天广深买菜卖饭小店收钱畅通度", top_k=6)
+    assert rewriter.calls == 1
+    assert out_weak.confidence_signals["initial_low_confidence"] is True
+    assert out_weak.confidence_signals["initial_reason"] == "weak_lexical_and_semantic"
+    assert out_weak.confidence_signals["max_vec_sim"] is not None
+
+    # 4. Close Top-1/Top-2 margin (< threshold) -> top2_ambiguous triggers rewrite & records ambiguous_pair
+    ret_amb = CatalogRetriever(
+        mgr,
+        query_rewriter=None,
+        cache_dir=tmp_path / "c4",
+        top2_margin_threshold=2.0,
+    )
+    out_amb_no_rw = ret_amb.search_catalog("净交易额", top_k=6)
+    assert out_amb_no_rw.low_confidence is True
+    assert out_amb_no_rw.low_confidence_reason == "top2_ambiguous"
+    assert len(out_amb_no_rw.confidence_signals["ambiguous_pair"]) == 2
+
+    ret_amb_rw = CatalogRetriever(
+        mgr,
+        query_rewriter=rewriter,
+        cache_dir=tmp_path / "c5",
+        top2_margin_threshold=2.0,
+    )
+    out_amb_rw = ret_amb_rw.search_catalog("净交易额", top_k=6)
+    assert rewriter.calls == 2
+    assert out_amb_rw.confidence_signals["initial_reason"] == "top2_ambiguous"
+
+
+def test_retrieval_ablation_runner_three_way_report(tmp_path: Path):
+    import numpy as np
+    from wxpay_data_agent.evals.retrieval_ablation import RetrievalAblationRunner
+
+    class _MockEmb:
+        model = "mock-bge-m3-ablation"
+
+        def embed(self, texts: list[str]) -> np.ndarray:
+            vecs: list[list[float]] = []
+            for t in texts:
+                if "dws_pay_channel_daily" in t or "收钱二维码" in t:
+                    vecs.append([0.99, 0.05, 0.0])
+                elif "ads_merchant_gmv_daily" in t or "餐馆饭店" in t:
+                    vecs.append([0.10, 0.99, 0.0])
+                else:
+                    vecs.append([0.05, 0.05, 0.99])
+            mat = np.asarray(vecs, dtype=np.float32)
+            return mat / np.linalg.norm(mat, axis=1, keepdims=True)
+
+    class _MockRw:
+        model = "mock-qwen-fast"
+
+        def rewrite(self, query: str, catalog_hint: str = "") -> str | None:
+            return "dws_pay_channel_daily ads_merchant_gmv_daily valid_pay_success_rate 行业"
+
+    runner = RetrievalAblationRunner(
+        embedder=_MockEmb(),
+        query_rewriter=_MockRw(),
+        cache_dir=tmp_path / "ab_cache",
+    )
+    try:
+        report = runner.run(max_standard=4, max_longtail=4)
+        md = runner.render_markdown(report)
+    finally:
+        runner.close()
+
+    assert len(report.summaries) == 6
+    assert "R1_BM25_ONLY" in md
+    assert "R2_BM25_BGE_M3_RRF" in md
+    assert "R3_HYBRID_RRF_REWRITE" in md
+    assert (tmp_path / "ab_cache" / "catalog_embeddings_v1.1.0.npz").is_file()

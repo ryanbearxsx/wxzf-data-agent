@@ -22,7 +22,7 @@ from wxpay_data_agent.schemas.common import (
     RunStatus,
     UserRole,
 )
-from wxpay_data_agent.schemas.runtime import AgentRun
+from wxpay_data_agent.schemas.runtime import AgentRun, TraceSpan
 from wxpay_data_agent.schemas.sse import SseEvent, SseEventType
 from wxpay_data_agent.tools.registry import (
     ToolExecutionContext,
@@ -112,7 +112,9 @@ class AgentOrchestrator:
             settings=self.settings, store=self.store
         )
         self.router = router or IntentRouter(
-            llm_gateway=self.llm_gateway, use_llm=enable_llm_routing
+            llm_gateway=self.llm_gateway,
+            use_llm=enable_llm_routing,
+            settings=self.settings,
         )
         self.subagent_runner = SubagentRunner(
             executor=self.executor,
@@ -191,7 +193,8 @@ class AgentOrchestrator:
         )
         self.store.upsert_run(agent_run)
 
-        # 1. 入口混合意图路由（感知同会话历史，防短追问被 I5 误杀）
+        # 1. 入口混合意图路由（感知同会话历史，防短追问被 I5/模糊检测误杀）
+        t_route0 = time.perf_counter()
         has_session_history = bool(
             self.store.list_memories(MemoryScope.WORKING, owner_key=sid)
         )
@@ -201,12 +204,33 @@ class AgentOrchestrator:
             run_id=rid,
             has_session_history=has_session_history,
         )
+        route_latency_ms = round((time.perf_counter() - t_route0) * 1000.0, 2)
         agent_run.intent = route.intent
-        agent_run.status = (
-            RunStatus.REJECTED if route.rejected else RunStatus.ROUTED
-        )
+        if route.rejected:
+            agent_run.status = RunStatus.REJECTED
+        elif route.routing_action == "clarify":
+            agent_run.status = RunStatus.NEEDS_CLARIFICATION
+        else:
+            agent_run.status = RunStatus.ROUTED
         agent_run.updated_at = datetime.now(timezone.utc)
         self.store.upsert_run(agent_run)
+        self.store.append_trace(
+            TraceSpan(
+                span_id=f"sp_{uuid.uuid4().hex[:12]}",
+                run_id=rid,
+                step_index=0,
+                component="intent_router",
+                latency_ms=route_latency_ms,
+                metadata={
+                    "intent": route.intent.value,
+                    "confidence": route.confidence,
+                    "confidence_source": route.confidence_source,
+                    "routing_action": route.routing_action,
+                    "used_llm": route.used_llm,
+                    "signals": route.signals,
+                },
+            )
+        )
 
         yield SseEvent(
             event=SseEventType.ROUTING,
@@ -228,6 +252,44 @@ class AgentOrchestrator:
                 intent=route.intent,
                 status=RunStatus.REJECTED,
                 final_answer=refusal,
+                active_handles=[],
+                executed_sqls=[],
+                lineage_tables=[],
+                verified_facts=[],
+                steps_used=0,
+                prompt_tokens=0,
+                completion_tokens=0,
+            )
+            yield SseEvent(
+                event=SseEventType.FINAL_ANSWER,
+                run_id=rid,
+                step_index=0,
+                payload=payload,
+            )
+            return
+
+        # 低置信度主动反问澄清，本轮不盲猜查库
+        if route.routing_action == "clarify":
+            clarify_msg = route.clarification_message or "请进一步明确指标与筛选条件后再为您查询。"
+            agent_run.status = RunStatus.NEEDS_CLARIFICATION
+            agent_run.final_answer = clarify_msg
+            agent_run.updated_at = datetime.now(timezone.utc)
+            self.store.upsert_run(agent_run)
+            self.memory_manager.save_session_turn(
+                session_id=sid,
+                run_id=rid,
+                user_query=query,
+                final_summary=clarify_msg,
+                verified_facts=[],
+                active_handles=[],
+                max_turns=3,
+            )
+            payload = self.evidence_verifier.build_provenance_payload(
+                run_id=rid,
+                session_id=sid,
+                intent=route.intent,
+                status=RunStatus.NEEDS_CLARIFICATION,
+                final_answer=clarify_msg,
                 active_handles=[],
                 executed_sqls=[],
                 lineage_tables=[],
@@ -273,6 +335,7 @@ class AgentOrchestrator:
             start_step=1,
             executed_sqls=[],
             lineage_tables=[],
+            force_strong_tier=(route.routing_action == "escalate_strong"),
         ):
             yield evt
 
@@ -509,6 +572,7 @@ class AgentOrchestrator:
         start_step: int,
         executed_sqls: list[str],
         lineage_tables: list[str],
+        force_strong_tier: bool = False,
     ) -> AsyncIterator[SseEvent]:
         intent = agent_run.intent or IntentType.I1_STANDARD_QUERY
         max_steps = (
@@ -582,7 +646,8 @@ class AgentOrchestrator:
             tier = (
                 "strong"
                 if (
-                    intent in (IntentType.I2_METRIC_AUDIT, IntentType.I3_ROOT_CAUSE_ANALYSIS)
+                    force_strong_tier
+                    or intent in (IntentType.I2_METRIC_AUDIT, IntentType.I3_ROOT_CAUSE_ANALYSIS)
                     or consecutive_retries > 0
                 )
                 else "fast"

@@ -39,6 +39,10 @@ class SearchCatalogOutput(BaseModel):
     matched_metrics: list[str] = Field(default_factory=list)      # 同步匹配到的官方指标名
     rewritten_query: str | None = None                            # 低置信度触发在线改写后的查询词
     retrieval_mode: str = "bm25"                                  # 实际检索模式：bm25 / hybrid_rrf / +rewrite
+    confidence_score: float = 1.0                                 # 综合检索置信度 [0, 1]（BM25+余弦+Margin）
+    low_confidence: bool = False                                  # 是否触发低置信度门控
+    low_confidence_reason: str | None = None                      # 触发原因（empty_hits / weak_lexical_and_semantic / top2_ambiguous）
+    confidence_signals: dict[str, Any] = Field(default_factory=dict)  # 诊断信号明细（max_bm25/max_vec_sim/top2_margin等）
 
 
 # ---- 工具 2：inspect_table_and_lineage（渐进式按需查看单表字段与血缘）----

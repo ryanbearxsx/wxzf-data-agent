@@ -39,7 +39,7 @@ from wxpay_data_agent.semantic.loader import SemanticManager
 
 jieba.setLogLevel(jieba.logging.WARNING)
 
-_RRF_K = 60.0
+_RRF_K = 10.0
 _MIN_VEC_COSINE = 0.20
 
 _LAYER_PRIOR: dict[TableLayer, float] = {
@@ -64,15 +64,21 @@ _GRAIN_ADJUSTMENT: dict[TableGrain, float] = {
 }
 
 _DIM_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "industry": ("行业", "类目", "餐饮", "零售", "交通出行", "医疗健康", "生活服务", "电商"),
-    "merchant_mode": ("服务商", "直连", "间连", "isv", "direct"),
+    "industry": ("行业", "类目", "餐饮", "零售", "交通出行", "医疗健康", "生活服务", "电商", "industry"),
+    "merchant_mode": ("服务商", "直连", "间连", "isv", "direct", "merchant_mode"),
     "merchant_id": ("商户号", "头部商户", "商户排名", "merchant_id"),
     "channel_id": ("通道", "渠道", "银行", "工行", "建行", "招行", "网联", "channel"),
-    "pay_method": ("支付方式", "支付产品", "付款码", "扫码", "小程序", "micropay", "jsapi", "native"),
+    "pay_method": ("支付方式", "支付产品", "付款码", "扫码", "小程序", "micropay", "jsapi", "native", "pay_method"),
     "error_code": ("错误码", "失败原因", "网关超时", "error_code"),
-    "risk_rule_id": ("风控规则", "误杀", "risk_rule"),
+    "risk_rule_id": ("风控规则", "误杀", "risk_rule", "risk_rule_id", "策略", "防欺诈", "拦截日志"),
     "pay_dt": ("隔日退款", "支付日", "归属日", "pay_dt"),
+    "fee_rate": ("费率", "手续费", "抽佣", "扣点", "fee_rate"),
+    "refund_reason": ("退款原因", "退钱原因", "申退理由", "refund_reason"),
 }
+
+_DISCRIMINATIVE_NON_DWS_DIMS: frozenset[str] = frozenset(
+    {"industry", "merchant_mode", "fee_rate", "error_code", "risk_rule_id", "refund_reason"}
+)
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]+")
 
@@ -220,9 +226,10 @@ class FastQueryRewriter:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         sys_prompt = (
-            "你是微信支付数据中台检索词改写器。请把用户的口语或业务黑话改写为简洁的数仓检索关键词，"
-            "准确补全隐含的官方指标编码、支付方式(MICROPAY/JSAPI/NATIVE/APP)、地区(华南/华东/华北/西南/华中)"
-            "与物理维度列名(industry/merchant_mode/channel_id/pay_method/error_code/risk_rule_id/pay_dt)。\n"
+            "你是微信支付数据中台检索词改写器。请把用户的口语或业务黑话改写为 2~5 个高信噪比的数仓检索关键词，"
+            "严格贴合原问题，只补全原句明确隐含的官方指标编码、支付方式(MICROPAY/JSAPI/NATIVE/APP)、"
+            "地区(华南/华东/华北/西南/华中)与维度列名(industry/merchant_mode/channel_id/pay_method/error_code/risk_rule_id/pay_dt/fee_rate/refund_reason)。\n"
+            "严禁无中生有填充原句未提及的无关列（如未问风控不要加 risk_blocked_orders，未问支付产品不要加 pay_method，未问行业不要加 industry）。\n"
             "可用官方指标编码：valid_pay_success_rate(有效支付成功率), net_gmv(净交易额), "
             "tx_cohort_net_gmv(交易归属日净交易额), gross_gmv(毛交易额), actual_pay_amount(用户实付), "
             "coupon_discount_amount(立减金), refund_amount(退款金额), refund_rate(退款率), "
@@ -278,7 +285,9 @@ class CatalogRetriever:
         embedder: Any | None = None,
         query_rewriter: Any | None = None,
         cache_dir: Path | str | None = None,
-        rewrite_bm25_threshold: float = 12.0,
+        rewrite_bm25_threshold: float | None = None,
+        vec_confident_threshold: float | None = None,
+        top2_margin_threshold: float | None = None,
     ) -> None:
         self.manager = manager or SemanticManager()
         self.settings = settings or get_settings()
@@ -287,7 +296,21 @@ class CatalogRetriever:
             if cache_dir is not None
             else self.settings.resolved_embedding_cache_dir
         )
-        self.rewrite_bm25_threshold = rewrite_bm25_threshold
+        self.rewrite_bm25_threshold = (
+            float(rewrite_bm25_threshold)
+            if rewrite_bm25_threshold is not None
+            else self.settings.retrieval_rewrite_bm25_threshold
+        )
+        self.vec_confident_threshold = (
+            float(vec_confident_threshold)
+            if vec_confident_threshold is not None
+            else self.settings.retrieval_vec_confident_threshold
+        )
+        self.top2_margin_threshold = (
+            float(top2_margin_threshold)
+            if top2_margin_threshold is not None
+            else self.settings.retrieval_top2_margin_threshold
+        )
 
         if embedder is not None:
             self.embedder = embedder
@@ -465,7 +488,7 @@ class CatalogRetriever:
 
     def _score_pass(
         self, query: str, top_k: int
-    ) -> tuple[list[CatalogHit], list[str], float, bool]:
+    ) -> tuple[list[CatalogHit], list[str], float, float, bool]:
         with self._lock:
             self._ensure_index()
             assert self._bm25 is not None
@@ -531,10 +554,17 @@ class CatalogRetriever:
             if m.candidate_tables:
                 for b in m.candidate_tables:
                     dims_set = set(b.supported_dimensions)
-                    if all(d in dims_set for d in req_dims):
-                        boost = max(0.25, 0.85 - 0.15 * b.priority)
-                    elif req_dims:
-                        boost = 0.02
+                    if req_dims:
+                        hit_count = sum(1 for d in req_dims if d in dims_set)
+                        cov_ratio = hit_count / len(req_dims)
+                        if cov_ratio == 1.0:
+                            boost = max(0.25, 0.85 - 0.15 * b.priority)
+                        elif cov_ratio > 0.0:
+                            boost = round(
+                                cov_ratio * max(0.20, 0.70 - 0.15 * b.priority), 4
+                            )
+                        else:
+                            boost = 0.02
                     else:
                         boost = max(0.25, 0.70 - 0.15 * b.priority)
                     binding_boost[b.table_name] = max(
@@ -545,11 +575,54 @@ class CatalogRetriever:
                     binding_boost.get(m.preferred_table, 0.0), 0.55
                 )
 
-        wants_hourly = "小时" in query or "hourly" in query.lower()
-        wants_monthly = "月度" in query or "月报" in query or "monthly" in query.lower()
+        q_low = query.lower()
+        wants_hourly = "小时" in query or "hourly" in q_low
+        wants_monthly = "月度" in query or "月报" in query or "monthly" in q_low
         wants_legacy = any(
-            w in query.lower() for w in ("历史", "旧版", "legacy", "备份", "废弃", "v1")
+            w in q_low for w in ("历史", "旧版", "legacy", "备份", "废弃", "v1")
         )
+        wants_detail = any(
+            w in q_low
+            for w in (
+                "明细",
+                "单笔",
+                "逐单",
+                "流水",
+                "错误码",
+                "故障码",
+                "报错码",
+                "error_code",
+                "日志",
+                "risk_rule",
+                "策略编号",
+                "原单",
+                "隔日退款",
+                "隔天",
+                "部分退",
+                "分好几次",
+                "dwd_",
+            )
+        )
+        wants_dim = any(
+            w in q_low
+            for w in (
+                "维表",
+                "维度表",
+                "档案",
+                "配置表",
+                "签约费率",
+                "手续费率",
+                "费率",
+                "结算账号",
+                "对公",
+                "fee_rate",
+                "settlement_account",
+                "dim_",
+            )
+        )
+
+        max_vec = max(vec_sims) if vec_sims else 0.0
+        strong_lexical = max_bm25 >= self.rewrite_bm25_threshold
 
         scored_hits: list[CatalogHit] = []
         for idx, (table, bm25_raw) in enumerate(zip(tables_snapshot, raw_scores)):
@@ -558,12 +631,33 @@ class CatalogRetriever:
             if bm25_raw <= 0.0 and b_boost <= 0.0 and not vec_hit:
                 continue
 
-            if rrf_scores is not None:
-                base_score = (rrf_scores[idx] / max_rrf) if max_rrf > 0.0 else 0.0
+            bm25_norm = (bm25_raw / max_bm25) if max_bm25 > 0.0 else 0.0
+            if rrf_scores is not None and vec_sims is not None:
+                vec_norm = (
+                    max(
+                        0.0,
+                        (vec_sims[idx] - _MIN_VEC_COSINE)
+                        / max(max_vec - _MIN_VEC_COSINE, 1e-6),
+                    )
+                    if vec_sims[idx] >= _MIN_VEC_COSINE
+                    else 0.0
+                )
+                rrf_norm = (rrf_scores[idx] / max_rrf) if max_rrf > 0.0 else 0.0
+                dense_fused = 0.55 * vec_norm + 0.45 * rrf_norm
+                if strong_lexical:
+                    base_score = 0.65 * bm25_norm + 0.35 * dense_fused
+                else:
+                    base_score = 0.25 * bm25_norm + 0.75 * dense_fused
             else:
-                base_score = (bm25_raw / max_bm25) if max_bm25 > 0.0 else 0.0
+                base_score = bm25_norm
 
-            total_score = base_score + _LAYER_PRIOR.get(table.layer, 0.0) + b_boost
+            layer_adj = _LAYER_PRIOR.get(table.layer, 0.0)
+            if wants_detail and table.layer == TableLayer.DWD:
+                layer_adj += 0.35
+            elif wants_dim and table.layer == TableLayer.DIM:
+                layer_adj += 0.30
+
+            total_score = base_score + layer_adj + b_boost
             status_adj = _STATUS_ADJUSTMENT.get(table.status, 0.0)
             if table.status == TableStatus.DEPRECATED and wants_legacy:
                 status_adj = 0.25
@@ -574,13 +668,22 @@ class CatalogRetriever:
                 grain_adj = 0.25
             elif table.grain == TableGrain.MONTHLY and wants_monthly:
                 grain_adj = 0.25
+            elif table.grain == TableGrain.DETAIL and wants_detail:
+                grain_adj = 0.15
+            elif table.grain == TableGrain.DIM and wants_dim:
+                grain_adj = 0.10
             total_score += grain_adj
 
-            # Boost if table's declared columns cover all requested dimensions
+            # Proportional dimension coverage + extra lift for discriminative non-DWS columns
             if req_dims and table.columns:
                 tbl_col_names = {c.name for c in table.columns}
-                if all(d in tbl_col_names for d in req_dims):
-                    total_score += 0.20
+                col_cov = sum(1 for d in req_dims if d in tbl_col_names) / len(req_dims)
+                total_score += 0.25 * col_cov
+                if any(
+                    d in _DISCRIMINATIVE_NON_DWS_DIMS and d in tbl_col_names
+                    for d in req_dims
+                ):
+                    total_score += 0.15
 
             scored_hits.append(
                 CatalogHit(
@@ -597,17 +700,85 @@ class CatalogRetriever:
             )
 
         scored_hits.sort(key=lambda h: h.score, reverse=True)
-        return scored_hits[:top_k], matched_metrics, max_bm25, (vec_sims is not None)
+        max_vec_sim = max(vec_sims) if vec_sims else 0.0
+        return scored_hits[:top_k], matched_metrics, max_bm25, max_vec_sim, (vec_sims is not None)
+
+    def _evaluate_confidence(
+        self,
+        hits: list[CatalogHit],
+        matched_metrics: list[str],
+        max_bm25: float,
+        max_vec_sim: float,
+        used_emb: bool,
+    ) -> tuple[bool, float, str | None, dict[str, Any]]:
+        """联合评估 BM25 + 向量余弦分 + Top-1/Top-2 Margin 置信度与歧义状态。"""
+        if not hits:
+            signals = {
+                "max_bm25": round(max_bm25, 4),
+                "max_vec_sim": round(max_vec_sim, 4) if used_emb else None,
+                "top2_margin": 0.0,
+                "matched_metric_count": len(matched_metrics),
+                "ambiguous_pair": [],
+            }
+            return True, 0.0, "empty_hits", signals
+
+        top2_margin = (
+            round(hits[0].score - hits[1].score, 4)
+            if len(hits) >= 2
+            else round(hits[0].score, 4)
+        )
+        is_ambiguous = len(hits) >= 2 and top2_margin < self.top2_margin_threshold
+        ambiguous_pair = [hits[0].table_name, hits[1].table_name] if is_ambiguous else []
+
+        bm25_norm = min(1.0, max_bm25 / max(self.rewrite_bm25_threshold * 1.5, 1.0))
+        vec_norm = min(1.0, max(0.0, max_vec_sim)) if used_emb else 0.0
+        metric_bonus = 0.25 if matched_metrics else 0.0
+        margin_bonus = min(
+            0.25,
+            (max(0.0, top2_margin) / max(self.top2_margin_threshold * 3.0, 0.01)) * 0.25,
+        )
+        if used_emb:
+            lexical_semantic = 0.25 * bm25_norm + 0.35 * vec_norm
+        else:
+            lexical_semantic = 0.55 * bm25_norm
+        confidence_score = round(
+            min(1.0, max(0.0, lexical_semantic + metric_bonus + margin_bonus)), 4
+        )
+
+        weak_lex_sem = (
+            not matched_metrics
+            and max_bm25 < self.rewrite_bm25_threshold
+            and (not used_emb or max_vec_sim < self.vec_confident_threshold)
+        )
+        if weak_lex_sem:
+            low_confidence, reason = True, "weak_lexical_and_semantic"
+        elif is_ambiguous:
+            low_confidence, reason = True, "top2_ambiguous"
+        else:
+            low_confidence, reason = False, None
+
+        signals = {
+            "max_bm25": round(max_bm25, 4),
+            "max_vec_sim": round(max_vec_sim, 4) if used_emb else None,
+            "top2_margin": top2_margin,
+            "matched_metric_count": len(matched_metrics),
+            "ambiguous_pair": ambiguous_pair,
+        }
+        return low_confidence, confidence_score, reason, signals
 
     def search_catalog(self, query: str, top_k: int = 6) -> SearchCatalogOutput:
-        """Funnel coarse retrieval using BM25 + optional Embedding RRF + low-confidence Rewrite."""
-        hits, matched_metrics, max_bm25, used_emb = self._score_pass(query, top_k)
+        """Funnel coarse retrieval using BM25 + optional Embedding RRF + joint-confidence Rewrite."""
+        hits, matched_metrics, max_bm25, max_vec_sim, used_emb = self._score_pass(
+            query, top_k
+        )
+        init_low, init_conf, init_reason, init_signals = self._evaluate_confidence(
+            hits, matched_metrics, max_bm25, max_vec_sim, used_emb
+        )
+        final_low, final_conf, final_reason = init_low, init_conf, init_reason
+        final_signals = dict(init_signals)
         rewritten_used: str | None = None
 
-        low_confidence = len(hits) == 0 or (
-            not matched_metrics and max_bm25 < self.rewrite_bm25_threshold
-        )
-        if low_confidence and self.query_rewriter is not None:
+        if init_low and self.query_rewriter is not None:
             try:
                 rewritten = self.query_rewriter.rewrite(query, self._catalog_hint)
             except Exception:
@@ -615,12 +786,21 @@ class CatalogRetriever:
             if rewritten and rewritten.strip() and rewritten.strip() != query.strip():
                 rewritten_used = rewritten.strip()
                 expanded_query = f"{query} {rewritten_used}"
-                hits2, matched2, _, used_emb2 = self._score_pass(expanded_query, top_k)
+                hits2, matched2, max_bm25_2, max_vec_2, used_emb2 = self._score_pass(
+                    expanded_query, top_k
+                )
                 if hits2:
                     hits = hits2
                 matched_metrics = list(dict.fromkeys([*matched_metrics, *matched2]))
                 used_emb = used_emb or used_emb2
+                final_low, final_conf, final_reason, final_signals = (
+                    self._evaluate_confidence(
+                        hits, matched_metrics, max_bm25_2, max_vec_2, used_emb
+                    )
+                )
 
+        final_signals["initial_low_confidence"] = init_low
+        final_signals["initial_reason"] = init_reason
         base_mode = "hybrid_rrf" if used_emb else "bm25"
         retrieval_mode = f"{base_mode}+rewrite" if rewritten_used else base_mode
         return SearchCatalogOutput(
@@ -628,6 +808,10 @@ class CatalogRetriever:
             matched_metrics=matched_metrics,
             rewritten_query=rewritten_used,
             retrieval_mode=retrieval_mode,
+            confidence_score=final_conf,
+            low_confidence=final_low,
+            low_confidence_reason=final_reason,
+            confidence_signals=final_signals,
         )
 
     def inspect_table(

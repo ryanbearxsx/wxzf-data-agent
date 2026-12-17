@@ -112,6 +112,26 @@ class Settings(BaseModel):
         default_factory=lambda: _env_float("QUERY_REWRITE_TIMEOUT_SECONDS", 3.0)
     )
 
+    # 选表检索与入口路由双置信度门控阈值（可由配置中心灰度下发）
+    retrieval_rewrite_bm25_threshold: float = Field(
+        default_factory=lambda: _env_float("RETRIEVAL_REWRITE_BM25_THRESHOLD", 12.0)
+    )
+    retrieval_vec_confident_threshold: float = Field(
+        default_factory=lambda: _env_float("RETRIEVAL_VEC_CONFIDENT_THRESHOLD", 0.65)
+    )
+    retrieval_top2_margin_threshold: float = Field(
+        default_factory=lambda: _env_float("RETRIEVAL_TOP2_MARGIN_THRESHOLD", 0.08)
+    )
+    route_high_confidence_threshold: float = Field(
+        default_factory=lambda: _env_float("ROUTE_HIGH_CONFIDENCE_THRESHOLD", 0.85)
+    )
+    route_low_confidence_threshold: float = Field(
+        default_factory=lambda: _env_float("ROUTE_LOW_CONFIDENCE_THRESHOLD", 0.55)
+    )
+    route_use_logprobs: bool = Field(
+        default_factory=lambda: _env_bool("ROUTE_USE_LOGPROBS", True)
+    )
+
     # 存储路径配置（默认相对于项目根目录，支持传绝对路径）
     warehouse_db_path: Path = Field(
         default_factory=lambda: Path(

@@ -31,11 +31,32 @@ class LLMResponse(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_prompt_tokens: int = 0
+    logprobs_content: list[dict[str, Any]] = Field(default_factory=list)
     ttft_ms: float = 0.0
     tpot_ms: float = 0.0
     latency_ms: float = 0.0
     from_replay: bool = False
     fallback_used: bool = False
+
+
+def _extract_choice_logprobs(choice: Any) -> list[dict[str, Any]]:
+    """Extract token/logprob pairs from an OpenAI-compatible choice or stream choice."""
+    lp_obj = choice.get("logprobs") if isinstance(choice, dict) else getattr(choice, "logprobs", None)
+    if lp_obj is None:
+        return []
+    content = lp_obj.get("content") if isinstance(lp_obj, dict) else getattr(lp_obj, "content", None)
+    if not content:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in content:
+        tok = item.get("token") if isinstance(item, dict) else getattr(item, "token", None)
+        lp = item.get("logprob") if isinstance(item, dict) else getattr(item, "logprob", None)
+        if tok is not None and lp is not None:
+            try:
+                out.append({"token": str(tok), "logprob": float(lp)})
+            except (TypeError, ValueError):
+                continue
+    return out
 
 
 def _extract_cached_prompt_tokens(usage: Any) -> int:
@@ -119,6 +140,8 @@ class LLMGateway:
         timeout_seconds: float = 15.0,
         run_id: str | None = None,
         step_index: int = 0,
+        logprobs: bool = False,
+        top_logprobs: int | None = None,
     ) -> LLMResponse:
         model = self.resolve_model(tier)
         mode = self.settings.llm_mode.strip().lower()
@@ -157,6 +180,8 @@ class LLMGateway:
                 temperature=temperature,
                 response_format=response_format,
                 timeout_seconds=timeout_seconds,
+                logprobs=logprobs,
+                top_logprobs=top_logprobs,
             )
         except Exception as exc:
             fallback_model = self.resolve_model("strong")
@@ -172,6 +197,8 @@ class LLMGateway:
                     temperature=temperature,
                     response_format=response_format,
                     timeout_seconds=timeout_seconds,
+                    logprobs=logprobs,
+                    top_logprobs=top_logprobs,
                 )
                 used_model = fallback_model
                 fallback_used = True
@@ -204,6 +231,8 @@ class LLMGateway:
         temperature: float,
         response_format: dict[str, Any] | None,
         timeout_seconds: float,
+        logprobs: bool = False,
+        top_logprobs: int | None = None,
     ) -> dict[str, Any]:
         client = self._get_client()
         kwargs: dict[str, Any] = {
@@ -216,6 +245,10 @@ class LLMGateway:
             kwargs["tools"] = tools
         if response_format:
             kwargs["response_format"] = response_format
+        if logprobs:
+            kwargs["logprobs"] = True
+            if top_logprobs is not None:
+                kwargs["top_logprobs"] = top_logprobs
 
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -238,41 +271,78 @@ class LLMGateway:
 
     async def _invoke_once(self, client: Any, base_kwargs: dict[str, Any]) -> dict[str, Any]:
         use_stream = bool(self.settings.llm_stream_telemetry)
-        if use_stream:
-            stream_kwargs = {
-                **base_kwargs,
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            }
+        req_base = dict(base_kwargs)
+        for _ in range(2):
+            if use_stream:
+                stream_kwargs = {
+                    **req_base,
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                }
+                t_req = time.perf_counter()
+                try:
+                    res = await client.chat.completions.create(**stream_kwargs)
+                except APIStatusError as exc:
+                    status = getattr(exc, "status_code", None)
+                    err_low = str(exc).lower()
+                    if (
+                        status in (400, 422)
+                        and "logprob" in err_low
+                        and ("logprobs" in req_base or "top_logprobs" in req_base)
+                    ):
+                        req_base.pop("logprobs", None)
+                        req_base.pop("top_logprobs", None)
+                        continue
+                    # Fallback once cleanly if a third-party gateway rejects stream_options/stream
+                    if status == 400 and "stream" in err_low:
+                        t_req = time.perf_counter()
+                        try:
+                            plain_res = await client.chat.completions.create(**req_base)
+                        except APIStatusError as exc2:
+                            if (
+                                getattr(exc2, "status_code", None) in (400, 422)
+                                and "logprob" in str(exc2).lower()
+                                and ("logprobs" in req_base or "top_logprobs" in req_base)
+                            ):
+                                req_base.pop("logprobs", None)
+                                req_base.pop("top_logprobs", None)
+                                plain_res = await client.chat.completions.create(**req_base)
+                            else:
+                                raise
+                        elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
+                        data = self._serialize_openai_completion(plain_res)
+                        data.setdefault("ttft_ms", elapsed_ms)
+                        return data
+                    raise
+
+                if hasattr(res, "__aiter__"):
+                    return await self._consume_stream_completion(res, t_req=t_req)
+                elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
+                data = self._serialize_openai_completion(res)
+                data.setdefault("ttft_ms", elapsed_ms)
+                return data
+
             t_req = time.perf_counter()
             try:
-                res = await client.chat.completions.create(**stream_kwargs)
+                completion = await client.chat.completions.create(**req_base)
             except APIStatusError as exc:
-                # Fallback once cleanly if a third-party gateway rejects stream_options/stream
-                if getattr(exc, "status_code", None) == 400 and "stream" in str(exc).lower():
-                    t_req = time.perf_counter()
-                    plain_res = await client.chat.completions.create(**base_kwargs)
-                    elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
-                    data = self._serialize_openai_completion(plain_res)
-                    data.setdefault("ttft_ms", elapsed_ms)
-                    return data
+                status = getattr(exc, "status_code", None)
+                if (
+                    status in (400, 422)
+                    and "logprob" in str(exc).lower()
+                    and ("logprobs" in req_base or "top_logprobs" in req_base)
+                ):
+                    req_base.pop("logprobs", None)
+                    req_base.pop("top_logprobs", None)
+                    continue
                 raise
-
-            if hasattr(res, "__aiter__"):
-                return await self._consume_stream_completion(res, t_req=t_req)
             elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
-            data = self._serialize_openai_completion(res)
+            if hasattr(completion, "__aiter__"):
+                return await self._consume_stream_completion(completion, t_req=t_req)
+            data = self._serialize_openai_completion(completion)
             data.setdefault("ttft_ms", elapsed_ms)
             return data
-
-        t_req = time.perf_counter()
-        completion = await client.chat.completions.create(**base_kwargs)
-        elapsed_ms = round((time.perf_counter() - t_req) * 1000.0, 2)
-        if hasattr(completion, "__aiter__"):
-            return await self._consume_stream_completion(completion, t_req=t_req)
-        data = self._serialize_openai_completion(completion)
-        data.setdefault("ttft_ms", elapsed_ms)
-        return data
+        raise RuntimeError("Unexpected retry exit in _invoke_once")
 
     @staticmethod
     async def _consume_stream_completion(
@@ -280,6 +350,7 @@ class LLMGateway:
     ) -> dict[str, Any]:
         content_parts: list[str] = []
         tc_acc: dict[int, dict[str, Any]] = {}
+        logprobs_acc: list[dict[str, Any]] = []
         first_token_at: float | None = None
         prompt_tokens = 0
         completion_tokens = 0
@@ -301,6 +372,7 @@ class LLMGateway:
             choices = getattr(chunk, "choices", None) or []
             if not choices:
                 continue
+            logprobs_acc.extend(_extract_choice_logprobs(choices[0]))
             delta = getattr(choices[0], "delta", None)
             if delta is None:
                 continue
@@ -372,6 +444,7 @@ class LLMGateway:
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "cached_prompt_tokens": cached_prompt_tokens,
+            "logprobs_content": logprobs_acc,
             "ttft_ms": ttft_ms,
             "tpot_ms": tpot_ms,
         }
@@ -403,6 +476,7 @@ class LLMGateway:
             "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
             "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
             "cached_prompt_tokens": _extract_cached_prompt_tokens(usage),
+            "logprobs_content": _extract_choice_logprobs(choice),
         }
 
     @staticmethod
@@ -425,6 +499,7 @@ class LLMGateway:
             prompt_tokens=int(raw.get("prompt_tokens", 0)),
             completion_tokens=int(raw.get("completion_tokens", 0)),
             cached_prompt_tokens=int(raw.get("cached_prompt_tokens", 0)),
+            logprobs_content=list(raw.get("logprobs_content") or []),
             ttft_ms=round(ttft_val, 2),
             tpot_ms=round(tpot_val, 2),
             latency_ms=latency_ms,

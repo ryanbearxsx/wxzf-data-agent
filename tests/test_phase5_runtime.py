@@ -644,3 +644,182 @@ def test_static_system_prefix_preserved_across_roles_and_intents(tmp_path):
     assert compute_prefix_reuse_ratio([p1, p2, p3]) >= 0.45
 
 
+def test_intent_router_logprobs_cross_check_and_three_tier_routing(tmp_path):
+    import math
+    import httpx
+    from openai import APIStatusError
+
+    def _make_logprob_completion(content: str, token_lps: list[tuple[str, float]]):
+        lp_items = [SimpleNamespace(token=t, logprob=lp) for t, lp in token_lps]
+        msg = SimpleNamespace(content=content, tool_calls=[])
+        choice = SimpleNamespace(
+            message=msg,
+            logprobs=SimpleNamespace(content=lp_items),
+        )
+        return SimpleNamespace(
+            choices=[choice],
+            usage=SimpleNamespace(prompt_tokens=20, completion_tokens=8),
+        )
+
+    # 1. Real logprobs overrides overconfident verbalized score & strips rejected logprobs on 400
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _lp_handler(call_idx, kwargs):
+        seen_kwargs.append(dict(kwargs))
+        if call_idx == 1:
+            return _make_logprob_completion(
+                content=json.dumps({"intent": "I1", "confidence": 0.99, "reason": "试探"}),
+                token_lps=[
+                    ('{"intent": "', -0.01),
+                    ("I1", -0.35),
+                    ('"', -0.01),
+                ],
+            )
+        if call_idx == 2 and "logprobs" in kwargs:
+            req = httpx.Request("POST", "https://mock.local/v1/chat/completions")
+            resp = httpx.Response(400, request=req)
+            raise APIStatusError(
+                "unsupported parameter: logprobs", response=resp, body={"error": "logprobs"}
+            )
+        return _make_completion(
+            content=json.dumps({"intent": "I1", "confidence": 0.92, "reason": "fallback ok"})
+        )
+
+    settings_lp = Settings(
+        state_db_path=tmp_path / "lp.sqlite",
+        replay_dir=tmp_path / "rep_lp",
+        llm_mode="live",
+        llm_stream_telemetry=False,
+        route_use_logprobs=True,
+    )
+    store_lp = SqliteStateStore(settings_lp.resolved_state_db_path)
+    gw_lp = LLMGateway(
+        settings=settings_lp,
+        store=store_lp,
+        client=ScriptedOpenAIClient(_lp_handler),
+    )
+    router_lp = IntentRouter(llm_gateway=gw_lp, use_llm=True, settings=settings_lp)
+
+    d_lp = asyncio.run(router_lp.route("查昨天华南区净GMV", UserRole.ANALYST))
+    assert seen_kwargs[0].get("logprobs") is True
+    assert d_lp.confidence_source == "logprobs"
+    assert abs(d_lp.confidence - round(math.exp(-0.35), 4)) < 1e-4
+    assert d_lp.routing_action == "escalate_strong"
+
+    # Gateway rejects logprobs on call 2 -> cleanly retries without logprobs on call 3
+    d_retry = asyncio.run(router_lp.route("查昨天华南区净GMV", UserRole.ANALYST))
+    assert "logprobs" not in seen_kwargs[-1]
+    assert d_retry.confidence_source == "llm_cross_checked"
+    assert d_retry.routing_action == "proceed"
+
+    # 2. Cross-check mismatch (LLM predicts I1 on RCA query) triggers escalate_strong -> strong tier in orchestrator
+    seen_models: list[str] = []
+
+    def _mismatch_handler(call_idx, kwargs):
+        seen_models.append(kwargs.get("model", ""))
+        if call_idx == 1:
+            # Router returns I1 with overconfident verbalized 0.90 on a clear RCA query ("暴跌")
+            return _make_completion(
+                content=json.dumps({"intent": "I1", "confidence": 0.90, "reason": "误判"})
+            )
+        if call_idx == 2:
+            return _make_completion(
+                tool_calls=[
+                    (
+                        "tc_strong_1",
+                        "query_semantic_metric",
+                        {
+                            "metrics": ["valid_pay_success_rate"],
+                            "dimensions": ["pay_method"],
+                            "where_clauses": ["dt = '2026-11-28'", "region = '华南'"],
+                            "purpose": "核查华南成功率暴跌",
+                        },
+                    )
+                ]
+            )
+        return _make_completion(content="已核实 2026-11-28 华南区成功率变化情况。")
+
+    client_mm = ScriptedOpenAIClient(_mismatch_handler)
+    settings_mm, exec_mm, gw_mm = _setup_runtime_env(
+        tmp_path / "mm",
+        client_mm,
+        fast_model="fast-model-x",
+        strong_model="strong-model-y",
+        llm_stream_telemetry=False,
+        route_use_logprobs=False,
+    )
+    orch_mm = AgentOrchestrator(
+        settings=settings_mm,
+        executor=exec_mm,
+        llm_gateway=gw_mm,
+        enable_llm_routing=True,
+    )
+    out_mm = asyncio.run(
+        orch_mm.run(
+            query="为什么 2026-11-28 华南成功率暴跌？",
+            user_id="u_mm",
+            user_role=UserRole.ANALYST,
+        )
+    )
+    assert out_mm.status == RunStatus.COMPLETED
+    assert seen_models[0] == "fast-model-x"   # Router uses fast model
+    assert seen_models[1] == "strong-model-y" # Escalated from I1 fast -> strong due to cross-check mismatch!
+    routing_evt = next(e for e in out_mm.events if e.event == SseEventType.ROUTING)
+    assert routing_evt.payload["routing_action"] == "escalate_strong"
+    assert routing_evt.payload["confidence_source"] == "llm_cross_checked"
+    assert routing_evt.payload["signals"]["heuristic_agreed"] is False
+
+    # 3. Low-confidence ambiguous query triggers NEEDS_CLARIFICATION (0 SQL), then multi-turn follow-up runs
+    def _clarify_handler(call_idx, _kwargs):
+        if call_idx == 1:
+            return _make_completion(
+                tool_calls=[
+                    (
+                        "tc_clarify_sql",
+                        "query_semantic_metric",
+                        {
+                            "metrics": ["net_gmv"],
+                            "dimensions": ["region"],
+                            "where_clauses": ["dt = '2026-11-28'"],
+                            "purpose": "澄清后按华南区查净GMV",
+                        },
+                    )
+                ]
+            )
+        return _make_completion(content="已按您的补充口径核实华南区净 GMV。")
+
+    client_cl = ScriptedOpenAIClient(_clarify_handler)
+    settings_cl, exec_cl, gw_cl = _setup_runtime_env(tmp_path / "cl", client_cl)
+    orch_cl = AgentOrchestrator(
+        settings=settings_cl,
+        executor=exec_cl,
+        llm_gateway=gw_cl,
+        enable_llm_routing=False,
+    )
+    out_clarify = asyncio.run(
+        orch_cl.run(
+            query="帮我查下昨天的数据",
+            user_id="u_cl",
+            user_role=UserRole.ANALYST,
+            session_id="sess_clarify_1",
+        )
+    )
+    assert out_clarify.status == RunStatus.NEEDS_CLARIFICATION
+    assert out_clarify.executed_sqls == []
+    assert out_clarify.steps_used == 0
+    assert client_cl.calls == 0
+    assert "净 GMV" in out_clarify.final_answer
+
+    out_followup = asyncio.run(
+        orch_cl.run(
+            query="查华南区净 GMV",
+            user_id="u_cl",
+            user_role=UserRole.ANALYST,
+            session_id="sess_clarify_1",
+        )
+    )
+    assert out_followup.status == RunStatus.COMPLETED
+    assert len(out_followup.active_handles) == 1
+
+
+
